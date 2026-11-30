@@ -27,6 +27,9 @@
 #include <arpa/inet.h>
 #include <linux/rtnetlink.h>
 
+#include "tools/sandbox/landlock.h"
+#include "tools/sandbox/seccomp.h"
+
 static int cloned_pid;
 
 int perror_sock(char *errmsg, const int sock) {
@@ -428,6 +431,7 @@ typedef struct _clone_arg {
   bool  mount_proc;
   int   sync_fd[2];
   char** argv;
+  const char* connect_ports;
 } clone_arg;
 
 int set_parent_uid(uid_t parent) {
@@ -483,6 +487,8 @@ int contain_child(void* p) {
     if (lo_up() || add_local_ip() || default_gateway()) {
       return 1;
     }
+  } else if (arg->connect_ports != NULL && (apply_landlock(arg->connect_ports) != 0 || apply_seccomp() != 0)) {
+    return 1;
   }
   execvp(arg->argv[0], arg->argv);  // If this returns, an error has occurred.
   fprintf(stderr, "exec %s: ", arg->argv[0]);
@@ -505,6 +511,7 @@ int contain(char* argv[], bool net, bool mount, bool sandbox_dir, bool mount_pro
   arg.mount = mount;
   arg.sandbox_dir = sandbox_dir;
   arg.mount_proc = mount_proc;
+  arg.connect_ports = getenv("SANDBOX_CONNECT_PORTS");
 
   if (pipe2(arg.sync_fd, O_CLOEXEC)) {
     perror("pipe");

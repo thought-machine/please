@@ -2,8 +2,16 @@ subinclude("///cc//build_defs:c", "///cc//build_defs:cc")
 
 c_library(
     name = "sandbox",
-    srcs = ["sandbox.c"],
+    srcs = [
+        "landlock.c",
+        "sandbox.c",
+        "seccomp.c",
+    ],
     hdrs = ["sandbox.h"],
+    private_hdrs = [
+        "landlock.h",
+        "seccomp.h",
+    ],
 )
 
 c_binary(
