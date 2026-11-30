@@ -65,8 +65,8 @@ func newInterpreter(state *core.BuildState, p *Parser, callbacks Callbacks) *int
 		i.subincludes = p.interpreter.subincludes
 		i.asts = p.interpreter.asts
 	} else {
-		i.subincludes = cmap.NewErrMap[string, pyDict](cmap.SmallShardCount, cmap.XXHash, nil)
-		i.asts = cmap.NewErrMap[string, []*Statement](cmap.SmallShardCount, cmap.XXHash, nil)
+		i.subincludes = cmap.NewErrMap[string, pyDict](cmap.SmallShardCount, cmap.XXHash)
+		i.asts = cmap.NewErrMap[string, []*Statement](cmap.SmallShardCount, cmap.XXHash)
 	}
 
 	if state.ParseMetadata {

@@ -163,7 +163,7 @@ func (graph *BuildGraph) AllPackages() iter.Seq[*Package] {
 func NewGraph() *BuildGraph {
 	g := &BuildGraph{
 		targets:     cmap.New[BuildLabel, *BuildTarget](cmap.DefaultShardCount, HashBuildLabel),
-		packages:    cmap.NewErrMap[packageKey, *Package](cmap.DefaultShardCount, hashPackageKey, nil),
+		packages:    cmap.NewErrMap[packageKey, *Package](cmap.DefaultShardCount, hashPackageKey),
 		subrepos:    cmap.New[string, *Subrepo](cmap.SmallShardCount, cmap.XXHash),
 		subincludes: cmap.New[BuildLabel, []BuildLabel](cmap.DefaultShardCount, HashBuildLabel),
 	}
