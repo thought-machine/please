@@ -589,6 +589,7 @@ type Configuration struct {
 		Platform                []string     `help:"Platform properties to request from remote workers, in the format key=value."`
 		CacheDuration           cli.Duration `help:"Length of time before we re-check locally cached build actions. Default is unlimited."`
 		BuildID                 string       `help:"ID of the build action that's being run, to attach to remote requests. If not set then one is automatically generated."`
+		GRPCMetadata            []string     `help:"Custom gRPC metadata to attach to every remote execution RPC, in the format key=value. Can be repeated." example:"Mettle-Client-Type=please"`
 	} `help:"Settings related to remote execution & caching using the Google remote execution APIs. This section is still experimental and subject to change."`
 	Size  map[string]*Size `help:"Named sizes of targets; these are the definitions of what can be passed to the 'size' argument."`
 	Cover struct {

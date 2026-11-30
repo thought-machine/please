@@ -700,12 +700,31 @@ func reencodeSRI(target *core.BuildTarget, h string) string {
 
 // dialOpts returns a set of dial options to apply based on the config.
 func (c *Client) dialOpts() ([]grpc.DialOption, error) {
-	opts := make([]grpc.DialOption, 4, 5)
+	opts := make([]grpc.DialOption, 4, 7)
 	opts[0] = grpc.WithStatsHandler(c.stats)
 	// Set an arbitrarily large (400MB) max message size so it isn't a limitation.
 	opts[1] = grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(419430400))
 	opts[2] = grpc.WithChainUnaryInterceptor(grpc_prometheus.UnaryClientInterceptor)
 	opts[3] = grpc.WithChainStreamInterceptor(grpc_prometheus.StreamClientInterceptor)
+
+	if len(c.state.Config.Remote.GRPCMetadata) != 0 {
+		kv := make([]string, 0, 2*len(c.state.Config.Remote.GRPCMetadata))
+		for _, entry := range c.state.Config.Remote.GRPCMetadata {
+			key, value, ok := strings.Cut(entry, "=")
+			if !ok || key == "" {
+				return nil, fmt.Errorf("invalid remote.metadata entry %q, expected key=value", entry)
+			}
+			kv = append(kv, key, value)
+		}
+		opts = append(opts,
+			grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, callOpts ...grpc.CallOption) error {
+				return invoker(metadata.AppendToOutgoingContext(ctx, kv...), method, req, reply, cc, callOpts...)
+			}),
+			grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, callOpts ...grpc.CallOption) (grpc.ClientStream, error) {
+				return streamer(metadata.AppendToOutgoingContext(ctx, kv...), desc, cc, method, callOpts...)
+			}),
+		)
+	}
 
 	if c.state.Config.Remote.AuthCommand != "" {
 		return append(opts, grpc.WithPerRPCCredentials(&commandCredProvider{

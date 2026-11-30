@@ -51,6 +51,7 @@ go_library(
 go_test(
     name = "remote_test",
     srcs = [
+        "dial_test.go",
         "filegroup_test.go",
         "impl_test.go",
         "remote_test.go",
@@ -74,6 +75,9 @@ go_test(
         "///third_party/go/google.golang.org_genproto_googleapis_rpc//status",
         "///third_party/go/google.golang.org_grpc//:grpc",
         "///third_party/go/google.golang.org_grpc//codes",
+        "///third_party/go/google.golang.org_grpc//credentials/insecure",
+        "///third_party/go/google.golang.org_grpc//health/grpc_health_v1",
+        "///third_party/go/google.golang.org_grpc//metadata",
         "///third_party/go/google.golang.org_grpc//status",
         "///third_party/go/google.golang.org_protobuf//proto",
         "///third_party/go/google.golang.org_protobuf//reflect/protoreflect",
