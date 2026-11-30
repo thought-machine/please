@@ -308,8 +308,6 @@ func bazelLoad(s *scope, args []pyObject) pyObject {
 // important to keep us from deadlocking all available parser threads (easy to happen if they're all waiting on a
 // single target which now can't start)
 func (s *scope) WaitForSubincludedTarget(ctx context.Context, l, dependent core.BuildLabel) (*core.BuildTarget, error) {
-	s.interpreter.limiter.Release()
-	defer s.interpreter.limiter.Acquire()
 	return s.interpreter.callbacks.BuildAndDownload(ctx, l, dependent)
 }
 
@@ -318,8 +316,6 @@ func (s *scope) WaitForSubincludedTarget(ctx context.Context, l, dependent core.
 // inline on this very goroutine, and it will try to take a parser slot of its own when it does. Holding
 // ours while we wait would deadlock us against ourselves as soon as every slot is held by a thread here.
 func (s *scope) WaitForSubrepo(ctx context.Context, subrepo string, defining, dependent core.BuildLabel) error {
-	s.interpreter.limiter.Release()
-	defer s.interpreter.limiter.Acquire()
 	return s.interpreter.callbacks.EnsureSubrepo(ctx, subrepo, defining, dependent)
 }
 

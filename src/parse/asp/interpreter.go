@@ -28,7 +28,6 @@ type interpreter struct {
 	configsMutex sync.RWMutex
 
 	breakpointMutex sync.Mutex
-	limiter         semaphore
 
 	stringMethods, dictMethods, configMethods map[string]*pyFunc
 
@@ -57,7 +56,6 @@ func newInterpreter(state *core.BuildState, p *Parser, callbacks Callbacks) *int
 		scope:         s,
 		parser:        p,
 		configs:       map[*core.BuildState]*pyConfig{},
-		limiter:       make(semaphore, state.Config.Parse.NumThreads),
 		regexCache:    cmap.New[string, *regexp.Regexp](cmap.SmallShardCount, cmap.XXHash),
 		pluginConfigs: map[pluginConfigKey]pyFrozenDict{},
 		callbacks:     callbacks,
@@ -67,8 +65,8 @@ func newInterpreter(state *core.BuildState, p *Parser, callbacks Callbacks) *int
 		i.subincludes = p.interpreter.subincludes
 		i.asts = p.interpreter.asts
 	} else {
-		i.subincludes = cmap.NewErrMap[string, pyDict](cmap.SmallShardCount, cmap.XXHash, i.limiter)
-		i.asts = cmap.NewErrMap[string, []*Statement](cmap.SmallShardCount, cmap.XXHash, i.limiter)
+		i.subincludes = cmap.NewErrMap[string, pyDict](cmap.SmallShardCount, cmap.XXHash, nil)
+		i.asts = cmap.NewErrMap[string, []*Statement](cmap.SmallShardCount, cmap.XXHash, nil)
 	}
 
 	if state.ParseMetadata {
