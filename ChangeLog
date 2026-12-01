@@ -1,3 +1,14 @@
+Version 17.36.0
+---------------
+    * Stop calling UpdateActionResult for remote_file (#3667)
+    * Honour remote action cache updatability (#3668)
+    * Read changed file names from git with -z (#3672)
+    * Add a new config setting to generate auth tokens from a command (#3673)
+    * Add a little fudge factor to token expiry time (#3674)
+    * Add support for attaching metadata headers to remote execution RPCs (#3679)
+    * Fix output of flaky tests in the CLI (#3675)
+    * Remove parse limiter (#3678)
+
 Version 17.35.2
 ---------------
     * Fix equality comparisons on frozen dicts / lists (#3657)
