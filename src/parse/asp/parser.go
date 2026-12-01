@@ -19,6 +19,12 @@ import (
 
 var log = logging.Log
 
+// A semaphore implements the standard synchronisation mechanism based on a buffered channel.
+type semaphore chan struct{}
+
+func (s semaphore) Acquire() { s <- struct{}{} }
+func (s semaphore) Release() { <-s }
+
 // Callbacks is the interface we require from something that we can call back to for builds / parsing a subrepo.
 type Callbacks interface {
 	EnsureSubrepo(ctx context.Context, subrepo string, defining, dependent core.BuildLabel) error
@@ -30,12 +36,16 @@ type Parser struct {
 	interpreter *interpreter
 	// Stashed set of source code for builtin rules.
 	builtins map[string][]byte
+
+	// Parallelism limiter to ensure we don't try to run too many parses simultaneously
+	limiter semaphore
 }
 
 // NewParser creates a new parser instance. One is normally sufficient for a process lifetime.
 func NewParser(state *core.BuildState, callbacks Callbacks) *Parser {
 	p := NewParserOnly()
 	p.interpreter = newInterpreter(state, p, callbacks)
+	p.limiter = p.interpreter.limiter
 	return p
 }
 
@@ -43,6 +53,7 @@ func NewParser(state *core.BuildState, callbacks Callbacks) *Parser {
 func NewParserOnly() *Parser {
 	return &Parser{
 		builtins: map[string][]byte{},
+		limiter:  make(semaphore, 10),
 	}
 }
 
@@ -76,6 +87,9 @@ func (p *Parser) MustLoadBuiltins(filename string, contents []byte) {
 // It returns true if the call was deferred at some point awaiting  target to build,
 // along with any error encountered.
 func (p *Parser) ParseFile(ctx context.Context, pkg *core.Package, label, dependent *core.BuildLabel, fs iofs.FS, filename string) error {
+	p.limiter.Acquire()
+	defer p.limiter.Release()
+
 	statements, err := p.parse(fs, filename)
 	if err != nil {
 		return err
@@ -90,6 +104,9 @@ func (p *Parser) ParseFile(ctx context.Context, pkg *core.Package, label, depend
 
 // PreloadSubinclude pre-registers a preload, forcing us to build any transitive preloads before we move on
 func (p *Parser) PreloadSubinclude(ctx context.Context, label core.BuildLabel) error {
+	p.limiter.Acquire()
+	defer p.limiter.Release()
+
 	// This is a throw away scope. We're just doing this to avoid race conditions setting this on the main scope.
 	// It takes the caller's context, not the interpreter's; this is the chain that is resolving the preloads,
 	// and anything it goes on to parse must know that.
@@ -103,6 +120,9 @@ func (p *Parser) PreloadSubinclude(ctx context.Context, label core.BuildLabel) e
 // The first return value is true if parsing succeeds - if the error is still non-nil
 // that indicates that interpretation failed.
 func (p *Parser) ParseReader(ctx context.Context, pkg *core.Package, r io.ReadSeeker, forLabel, dependent *core.BuildLabel) (bool, error) {
+	p.limiter.Acquire()
+	defer p.limiter.Release()
+
 	stmts, err := p.parseAndHandleErrors(r)
 	if err != nil {
 		return false, err

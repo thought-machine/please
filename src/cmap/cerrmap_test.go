@@ -9,7 +9,7 @@ import (
 )
 
 func TestErrMap(t *testing.T) {
-	m := NewErrMap[int, int](DefaultShardCount, hashInts)
+	m := NewErrMap[int, int](DefaultShardCount, hashInts, nil)
 	assert.True(t, m.Add(5, 7))
 	assert.True(t, m.Add(7, 5))
 	err := fmt.Errorf("it broke")
@@ -22,7 +22,7 @@ func TestErrMap(t *testing.T) {
 }
 
 func TestErrWait(t *testing.T) {
-	m := NewErrMap[int, int](DefaultShardCount, hashInts)
+	m := NewErrMap[int, int](DefaultShardCount, hashInts, nil)
 	v, err := m.GetOrSet(5, func() (int, error) {
 		return 5, nil
 	})
@@ -35,7 +35,7 @@ func TestErrWait(t *testing.T) {
 }
 
 func TestErrMapGetOrSetPanicReturnsErrorToFirstCaller(t *testing.T) {
-	m := NewErrMap[int, int](DefaultShardCount, hashInts)
+	m := NewErrMap[int, int](DefaultShardCount, hashInts, nil)
 	v, err := m.GetOrSet(9, func() (int, error) {
 		panic(fmt.Errorf("it broke"))
 	})
@@ -45,7 +45,7 @@ func TestErrMapGetOrSetPanicReturnsErrorToFirstCaller(t *testing.T) {
 }
 
 func TestValues(t *testing.T) {
-	m := NewErrMap[int, int](DefaultShardCount, hashInts)
+	m := NewErrMap[int, int](DefaultShardCount, hashInts, nil)
 	broke := fmt.Errorf("it broke")
 	m.Set(1, 2)
 	m.Set(3, 4)
