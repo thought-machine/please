@@ -1,3 +1,7 @@
+Version 17.36.1
+---------------
+    * Revert "Remove parse limiter (#3678)" (#3683)
+
 Version 17.36.0
 ---------------
     * Stop calling UpdateActionResult for remote_file (#3667)
