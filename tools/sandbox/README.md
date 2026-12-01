@@ -1,8 +1,23 @@
 # please_sandbox
 
 > [!CAUTION]
-> The Please Sandbox is not a security boundary. It is not designed to run untrusted or malicious
-> code.
+> The Please Sandbox isolates builds and tests from each other and from the host, to keep them
+> hermetic and to stop them interfering with things by accident. Its restrictions are enforced by
+> the kernel, so a process can't simply opt out of them, but it has not been hardened against
+> deliberately malicious code and should not yet be relied on as a security boundary. In particular:
+>
+> - the host filesystem stays readable, apart from paths hidden with `SANDBOX_DIRS`;
+> - only the root mount is made read-only; other filesystems mounted below it (e.g.
+>   `/run/user/<uid>`, a separate `/home`, or `/tmp` when `TMP_DIR` is under it) stay writable;
+> - if `SANDBOX_UID_MAP` maps the user to root inside the sandbox, the sandboxed process keeps its
+>   capabilities and can undo the sandbox's mounts, e.g. remount `/` read-write or unmount the
+>   directories hidden by `SANDBOX_DIRS`;
+> - Unix sockets on the filesystem (e.g. `/var/run/docker.sock`) stay reachable, and could give
+>   access to the network or the host;
+> - apart from the `SANDBOX_CONNECT_PORTS` filter, there's no seccomp filter, so the sandboxed
+>   process can reach the whole kernel API, including creating further user namespaces;
+> - with `SANDBOX_CONNECT_PORTS`, only outbound TCP is restricted (see
+>   [Restricting TCP connections](#restricting-tcp-connections)).
 
 `please_sandbox` is a wrapper that allows running a given binary in Linux namespaces. By default, it
 creates PID, IPC, UTS, user, mount and network namespaces. It also does a bunch of things on the
