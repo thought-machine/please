@@ -64,11 +64,11 @@ func Run(targets, preTargets []core.BuildLabel, state *core.BuildState, progress
 		progress: progress,
 		buildOnce: cmap.NewErrMap[core.BuildLabel, *core.BuildTarget](cmap.DefaultShardCount, func(l core.BuildLabel) uint64 {
 			return cmap.XXHashes(l.Subrepo, l.PackageName, l.Name)
-		}),
+		}, nil),
 		parseOnce: cmap.New[core.BuildLabel, struct{}](cmap.DefaultShardCount, func(l core.BuildLabel) uint64 {
 			return cmap.XXHashes(l.Subrepo, l.PackageName, l.Name)
 		}),
-		preloadOnce:   cmap.NewErrMap[string, struct{}](cmap.SmallShardCount, cmap.XXHash),
+		preloadOnce:   cmap.NewErrMap[string, struct{}](cmap.SmallShardCount, cmap.XXHash, nil),
 		localLimiter:  make(limiter, state.Config.Please.NumThreads),
 		remoteLimiter: make(limiter, state.Config.NumRemoteExecutors()),
 		anyRemote:     state.Config.NumRemoteExecutors() > 0,

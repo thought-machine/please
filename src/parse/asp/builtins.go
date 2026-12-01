@@ -1,6 +1,7 @@
 package asp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -303,6 +304,25 @@ func bazelLoad(s *scope, args []pyObject) pyObject {
 	return None
 }
 
+// WaitForSubincludedTarget drops the interpreter lock and waits for the subincluded target to be built. This is
+// important to keep us from deadlocking all available parser threads (easy to happen if they're all waiting on a
+// single target which now can't start)
+func (s *scope) WaitForSubincludedTarget(ctx context.Context, l, dependent core.BuildLabel) (*core.BuildTarget, error) {
+	s.interpreter.limiter.Release()
+	defer s.interpreter.limiter.Acquire()
+	return s.interpreter.callbacks.BuildAndDownload(ctx, l, dependent)
+}
+
+// WaitForSubrepo drops the interpreter lock and waits for the given subrepo to be defined. Like
+// WaitForSubincludedTarget this is essential rather than just polite: parsing that package can happen
+// inline on this very goroutine, and it will try to take a parser slot of its own when it does. Holding
+// ours while we wait would deadlock us against ourselves as soon as every slot is held by a thread here.
+func (s *scope) WaitForSubrepo(ctx context.Context, subrepo string, defining, dependent core.BuildLabel) error {
+	s.interpreter.limiter.Release()
+	defer s.interpreter.limiter.Acquire()
+	return s.interpreter.callbacks.EnsureSubrepo(ctx, subrepo, defining, dependent)
+}
+
 // builtinFail raises an immediate error that can't be intercepted.
 func builtinFail(s *scope, args []pyObject) pyObject {
 	s.Error("%s", string(args[0].(pyString)))
@@ -392,7 +412,7 @@ func subincludeTarget(s *scope, l core.BuildLabel) *core.BuildTarget {
 	// When this happens, both parse thread "WaitForBuiltTarget" expecting the other to queue the target to be built.
 	//
 	// By parsing the package first, the subrepo package's subinclude will queue the subrepo target to be built before
-	// we call BuildAndDownload below avoiding the lockup.
+	// we call WaitForSubincludedTarget below avoiding the lockup.
 	subrepoLabel := l.SubrepoLabel(s.state)
 	// Make sure we don't wait on the defining package if we are already the one parsing it
 	parsingDefiningPkg := s.pkg != nil && subrepoLabel.PackageName == s.pkg.Name && subrepoLabel.Subrepo == s.pkg.SubrepoName
@@ -405,7 +425,7 @@ func subincludeTarget(s *scope, l core.BuildLabel) *core.BuildTarget {
 		ctx := pprof.WithLabels(s.ctx, pprof.Labels("subinclude "+subrepoPackageLabel.String(), pkgLabel.String()))
 		pprof.SetGoroutineLabels(ctx)
 		defer pprof.SetGoroutineLabels(s.ctx)
-		if err := s.interpreter.callbacks.EnsureSubrepo(ctx, l.Subrepo, subrepoPackageLabel, pkgLabel); err != nil {
+		if err := s.WaitForSubrepo(ctx, l.Subrepo, subrepoPackageLabel, pkgLabel); err != nil {
 			s.Error("Failed to parse subrepo target: %w", err)
 		}
 	}
@@ -418,14 +438,14 @@ func subincludeTarget(s *scope, l core.BuildLabel) *core.BuildTarget {
 	isLocal := s.pkg != nil && l.Subrepo == s.pkg.Label().Subrepo && l.PackageName == s.pkg.Name
 
 	// If the subinclude is local to this package, it must already exist in the graph. If it already exists in the graph
-	// but isn't activated, we should activate it otherwise BuildAndDownload might block. This can happen when
+	// but isn't activated, we should activate it otherwise WaitForSubincludedTarget might block. This can happen when
 	// another package also subincludes this target, and queues it first.
 	t := s.state.Graph.Target(l)
 	if t == nil && isLocal {
 		s.Error("Target :%s is not defined in this package; it has to be defined before the subinclude() call", l.Name)
 	}
 	s.recordSubinclude(l)
-	t, err := s.interpreter.callbacks.BuildAndDownload(ctx, l, pkgLabel)
+	t, err := s.WaitForSubincludedTarget(ctx, l, pkgLabel)
 	if err != nil {
 		s.Error("Failed to build subincluded target: %w", err)
 	}

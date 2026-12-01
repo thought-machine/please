@@ -7,11 +7,18 @@ import (
 	"runtime/debug"
 )
 
+// A Limiter is the interface that we use to release/acquire workers while waiting.
+type Limiter interface {
+	Acquire()
+	Release()
+}
+
 // NewErrMap returns a map that extends Map with an error type, which callers can also wait on
 // and receive if something goes wrong.
-func NewErrMap[K comparable, V any](shardCount uint64, hasher func(K) uint64) *ErrMap[K, V] {
+func NewErrMap[K comparable, V any](shardCount uint64, hasher func(K) uint64, limiter Limiter) *ErrMap[K, V] {
 	return &ErrMap[K, V]{
 		m: New[K, errV[V]](shardCount, hasher),
+		l: limiter,
 	}
 }
 
@@ -23,6 +30,7 @@ type errV[V any] struct {
 // An ErrMap extends Map with returned errors as a first-class concept
 type ErrMap[K comparable, V any] struct {
 	m *Map[K, errV[V]]
+	l Limiter
 }
 
 // Add adds the new item to the map.
@@ -67,6 +75,11 @@ func (m *ErrMap[K, V]) GetOrSet(key K, f func() (V, error)) (val V, err error) {
 		m.m.Set(key, errV[V]{Val: val, Err: err})
 		return val, err
 	} else if wait != nil {
+		if m.l != nil {
+			// Release the limiter for the duration we're waiting
+			m.l.Release()
+			defer m.l.Acquire()
+		}
 		<-wait
 		return m.Get(key)
 	}
@@ -99,6 +112,11 @@ func (m *ErrMap[K, V]) GetOrSetCtx(ctx context.Context, key K, f func() (V, erro
 		m.m.Set(key, errV[V]{Val: val, Err: err})
 		return val, err
 	} else if wait != nil {
+		if m.l != nil {
+			// Release the limiter for the duration we're waiting
+			m.l.Release()
+			defer m.l.Acquire()
+		}
 		select {
 		case <-wait:
 			return m.Get(key)
