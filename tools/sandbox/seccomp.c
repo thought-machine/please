@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/netlink.h>
 #include <linux/seccomp.h>
 #include <netinet/in.h>
 #include <stddef.h>
@@ -18,6 +19,8 @@
 #define NATIVE_ARCH AUDIT_ARCH_X86_64
 #elif defined(__aarch64__)
 #define NATIVE_ARCH AUDIT_ARCH_AARCH64
+#else
+#error "Unsupported architecture"
 #endif
 #ifndef __NR_io_uring_setup
 #define __NR_io_uring_setup 425
@@ -27,9 +30,7 @@
 #define JEQ(k, jt, jf)  BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (k), (jt), (jf))
 #define RET(v)          BPF_STMT(BPF_RET | BPF_K, (v))
 
-// apply_seccomp limits socket creation to Unix, TCP and UDP sockets. Landlock's TCP rules only
-// cover IPPROTO_TCP, so other stream protocols (MPTCP, SCTP, SMC) would otherwise bypass them.
-int apply_seccomp() {
+int apply_seccomp(void) {
   struct sock_filter filter[] = {
     // Kill other ABIs (i386 socketcall, x32) rather than filtering them separately.
     LD(arch),
@@ -52,20 +53,29 @@ int apply_seccomp() {
     // Anything other than socket is allowed.
     JEQ(__NR_socket, 1, 0),
     RET(SECCOMP_RET_ALLOW),
-    // socket: AF_UNIX, or AF_INET/AF_INET6 + SOCK_STREAM/SOCK_DGRAM + protocol 0/TCP/UDP.
+    // socket: AF_UNIX; AF_NETLINK + NETLINK_ROUTE; or AF_INET/AF_INET6 + SOCK_STREAM/SOCK_DGRAM +
+    // protocol 0/TCP/UDP. Jump offsets are relative to the next instruction; targets are noted.
     LD(args[0]),
-    JEQ(AF_UNIX, 11, 0),
-    JEQ(AF_INET, 1, 0),
-    JEQ(AF_INET6, 0, 8),
+    JEQ(AF_UNIX, 14, 0),                       // -> allow
+    JEQ(AF_NETLINK, 10, 0),                    // -> netlink
+    JEQ(AF_INET, 1, 0),                        // -> inet
+    JEQ(AF_INET6, 0, 10),                      // else -> deny
+    // inet:
     LD(args[1]),
     BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf),  // strip SOCK_NONBLOCK | SOCK_CLOEXEC
     JEQ(SOCK_STREAM, 1, 0),
-    JEQ(SOCK_DGRAM, 0, 4),
+    JEQ(SOCK_DGRAM, 0, 6),                     // else -> deny
     LD(args[2]),
-    JEQ(0, 3, 0),
-    JEQ(IPPROTO_TCP, 2, 0),
-    JEQ(IPPROTO_UDP, 1, 0),
+    JEQ(0, 5, 0),                              // -> allow
+    JEQ(IPPROTO_TCP, 4, 0),                    // -> allow
+    JEQ(IPPROTO_UDP, 3, 2),                    // -> allow, else -> deny
+    // netlink: NETLINK_ROUTE only (interface / address / route queries). The host network
+    // namespace is owned by a user namespace we have no capabilities in, so this is read-only.
+    LD(args[2]),
+    JEQ(NETLINK_ROUTE, 1, 0),                  // -> allow, else -> deny
+    // deny:
     RET(SECCOMP_RET_ERRNO | EACCES),
+    // allow:
     RET(SECCOMP_RET_ALLOW),
   };
   struct sock_fprog prog = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };

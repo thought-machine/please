@@ -446,6 +446,19 @@ int set_parent_uid(uid_t parent) {
   return 0;
 }
 
+// restrict_network limits TCP connect() to the given comma-separated ports and restricts which
+// sockets can be created. It's used when sharing the host's network namespace.
+int restrict_network(const char* ports) {
+  // Ensure nothing exec'd from here on can gain privileges (setuid bits, file capabilities).
+  // Landlock and seccomp would also accept CAP_SYS_ADMIN in our user namespace, but this means the
+  // restrictions don't depend on what capabilities we happen to hold.
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+    perror("PR_SET_NO_NEW_PRIVS");
+    return 1;
+  }
+  return apply_landlock(ports) || apply_seccomp();
+}
+
 // contain_child is the entrypoint for the child process.
 int contain_child(void* p) {
   clone_arg* arg = p;
@@ -487,7 +500,7 @@ int contain_child(void* p) {
     if (lo_up() || add_local_ip() || default_gateway()) {
       return 1;
     }
-  } else if (arg->connect_ports != NULL && (apply_landlock(arg->connect_ports) != 0 || apply_seccomp() != 0)) {
+  } else if (arg->connect_ports != NULL && restrict_network(arg->connect_ports) != 0) {
     return 1;
   }
   execvp(arg->argv[0], arg->argv);  // If this returns, an error has occurred.

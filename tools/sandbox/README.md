@@ -29,6 +29,32 @@ When the network namespace is used, the loopback interface is brought up with an
 address, which defaults to 10.1.1.1. The `SANDBOX_LOCAL_IP` environment variable can be used
 to change this IP, and setting it to the empty string disables the extra address entirely.
 
+## Restricting TCP connections
+
+When the network namespace is shared (`SHARE_NETWORK=1`), setting `SANDBOX_CONNECT_PORTS` to a
+comma-separated list of ports (e.g. `443,8080`) restricts outbound TCP connections to those ports.
+Setting it to the empty string blocks all outbound TCP connections; leaving it unset applies no
+restriction. It's ignored when the sandbox creates its own network namespace, since nothing outside
+it is reachable then anyway.
+
+This uses [Landlock](https://docs.kernel.org/userspace-api/landlock.html), which requires Linux 6.7
+or later; the sandbox fails rather than running unrestricted on older kernels. It also:
+
+- sets `PR_SET_NO_NEW_PRIVS`, so setuid binaries and file capabilities have no effect;
+- installs a seccomp filter that only allows Unix, TCP, UDP and `NETLINK_ROUTE` sockets (so other
+  protocols such as MPTCP or SCTP can't bypass the TCP rules), blocks `io_uring` and kills any
+  process making syscalls via another ABI (e.g. 32-bit binaries);
+- on Linux 6.12 or later, prevents connecting to abstract Unix sockets and signalling processes
+  outside the sandbox.
+
+Note what this does **not** restrict:
+
+- UDP is unrestricted (including DNS and QUIC);
+- binding and listening on TCP ports is unrestricted;
+- Unix sockets on the filesystem (e.g. `/var/run/docker.sock`) are reachable, and a process
+  listening on one may proxy connections elsewhere;
+- allowed ports are allowed to any destination address.
+
 ## Using the knobs with Please
 
 Please invokes the tool configured in `[sandbox] tool` with the command to run as its arguments,

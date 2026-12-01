@@ -1,6 +1,9 @@
 go_test(
     name = "sandbox_test",
-    srcs = ["sandbox_test.go"],
+    srcs = [
+        "connect_ports_test.go",
+        "sandbox_test.go",
+    ],
     data = {
         "please_sandbox": "//tools/sandbox:please_sandbox",
     },
@@ -12,5 +15,6 @@ go_test(
     sandbox = False,
     deps = [
         "///third_party/go/github.com_stretchr_testify//require",
+        "///third_party/go/golang.org_x_sys//unix",
     ],
 )
