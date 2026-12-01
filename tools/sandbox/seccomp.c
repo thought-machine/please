@@ -49,6 +49,22 @@ int apply_seccomp(void) {
     // io_uring can create sockets without going through socket(2).
     JEQ(__NR_io_uring_setup, 0, 1),
     RET(SECCOMP_RET_ERRNO | ENOSYS),
+    // TCP Fast Open connects from sendto/sendmsg/sendmmsg with MSG_FASTOPEN without going through
+    // connect(2), which Landlock doesn't check on kernels without the fix for that (stable v6.18.55
+    // / v7.2.9). Report it as unsupported, as the kernel does when TFO is disabled by sysctl, so
+    // clients can fall back to connect(). Flags are args[2] for sendmsg, args[3] for the others.
+    JEQ(__NR_sendmsg, 2, 0),                   // -> sendmsg
+    JEQ(__NR_sendto, 3, 0),                    // -> sendto
+    JEQ(__NR_sendmmsg, 2, 6),                  // -> sendto, else -> socketpair
+    // sendmsg:
+    LD(args[2]),
+    BPF_JUMP(BPF_JMP | BPF_JA, 1, 0, 0),       // -> flags
+    // sendto:
+    LD(args[3]),
+    // flags:
+    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MSG_FASTOPEN, 0, 1),
+    RET(SECCOMP_RET_ERRNO | EOPNOTSUPP),
+    RET(SECCOMP_RET_ALLOW),
     // socketpair: AF_UNIX only.
     JEQ(__NR_socketpair, 0, 4),
     LD(args[0]),

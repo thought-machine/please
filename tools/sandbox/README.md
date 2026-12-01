@@ -59,6 +59,9 @@ or later; the sandbox fails rather than running unrestricted on older kernels. I
 - installs a seccomp filter that only allows Unix, TCP, UDP and `NETLINK_ROUTE` sockets (so other
   protocols such as MPTCP or SCTP can't bypass the TCP rules), blocks `io_uring` and kills any
   process making syscalls via another ABI (e.g. 32-bit binaries);
+- makes TCP Fast Open via `MSG_FASTOPEN` fail with `EOPNOTSUPP` (as if disabled by sysctl), even to
+  allowed ports, since older kernels don't apply Landlock's rules to it; clients should fall back
+  to `connect()`;
 - on Linux 6.12 or later, prevents connecting to abstract Unix sockets and signalling processes
   outside the sandbox.
 

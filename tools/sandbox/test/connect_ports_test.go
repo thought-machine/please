@@ -79,7 +79,7 @@ func (o op) run() error {
 		return n
 	}
 	switch o.kind {
-	case "tcp", "tfo", "udp":
+	case "tcp", "tfo", "tfo-sendmsg", "udp":
 		sa, family := sockaddr(o.args[0], atoi(1))
 		typ := unix.SOCK_STREAM
 		if o.kind == "udp" {
@@ -93,6 +93,9 @@ func (o op) run() error {
 		if o.kind == "tfo" {
 			// TCP Fast Open connects implicitly from sendto(), not via connect().
 			return unix.Sendto(fd, []byte(o.name), unix.MSG_FASTOPEN, sa)
+		} else if o.kind == "tfo-sendmsg" {
+			_, err := unix.SendmsgN(fd, []byte(o.name), nil, sa, unix.MSG_FASTOPEN)
+			return err
 		} else if o.kind == "udp" {
 			return unix.Sendto(fd, []byte(o.name), 0, sa)
 		} else if err := unix.Connect(fd, sa); err != nil {
@@ -348,9 +351,11 @@ func TestConnectPorts(t *testing.T) {
 	exps := []expectation{
 		{op: op{"connect-allowed4", "tcp", []string{"127.0.0.1", itoa(allowed4)}}, result: "OK", received: allowedRec4},
 		{op: op{"connect-denied4", "tcp", []string{"127.0.0.1", itoa(denied4)}}, result: "EACCES", notRecv: deniedRec4, control: "OK"},
-		// TCP Fast Open's implicit connect must also be restricted. If TFO is disabled by sysctl the
-		// kernel never attempts a connection, so we only insist that nothing got through.
-		{op: op{"tfo-denied4", "tfo", []string{"127.0.0.1", itoa(denied4)}}, notOK: true, notRecv: deniedRec4},
+		// TCP Fast Open connects implicitly, which older kernels don't apply Landlock rules to, so
+		// seccomp reports it as unsupported regardless of port.
+		{op: op{"tfo-allowed4", "tfo", []string{"127.0.0.1", itoa(allowed4)}}, result: unix.ErrnoName(unix.EOPNOTSUPP), notRecv: allowedRec4},
+		{op: op{"tfo-denied4", "tfo", []string{"127.0.0.1", itoa(denied4)}}, result: unix.ErrnoName(unix.EOPNOTSUPP), notRecv: deniedRec4},
+		{op: op{"tfo-sendmsg-denied4", "tfo-sendmsg", []string{"127.0.0.1", itoa(denied4)}}, result: unix.ErrnoName(unix.EOPNOTSUPP), notRecv: deniedRec4},
 		{op: op{"udp", "udp", []string{"127.0.0.1", itoa(udpPort)}}, result: "OK", received: udpRec},
 		{op: op{"bind", "bind", nil}, result: "OK"},
 		{op: op{"socket-mptcp", "socket", []string{itoa(unix.AF_INET), itoa(unix.SOCK_STREAM), itoa(unix.IPPROTO_MPTCP)}}, result: "EACCES"},
