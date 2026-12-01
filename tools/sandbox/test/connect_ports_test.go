@@ -181,7 +181,8 @@ func runProbeInSandbox(t *testing.T, ports *string, shareNetwork bool, ops ...op
 	t.Helper()
 	self, err := os.Executable()
 	require.NoError(t, err)
-	args := []string{self}
+	args := make([]string, 1, len(ops)+1)
+	args[0] = self
 	for _, o := range ops {
 		args = append(args, o.String())
 	}
