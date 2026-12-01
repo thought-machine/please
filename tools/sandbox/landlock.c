@@ -11,6 +11,42 @@
 #include <string.h>
 #include <sys/syscall.h>
 
+// Many distros ship headers that predate the Landlock features we use, so fill in anything missing.
+// The uapi is stable and the kernel's ABI version is checked at runtime, so this works regardless
+// of which header version we were compiled against.
+#ifndef __NR_landlock_create_ruleset
+#define __NR_landlock_create_ruleset 444
+#endif
+#ifndef __NR_landlock_add_rule
+#define __NR_landlock_add_rule 445
+#endif
+#ifndef __NR_landlock_restrict_self
+#define __NR_landlock_restrict_self 446
+#endif
+
+#ifndef LANDLOCK_ACCESS_NET_CONNECT_TCP
+// Headers older than Linux 6.7 have no network rules at all, so we can use the real names.
+#define LANDLOCK_ACCESS_NET_CONNECT_TCP (1ULL << 1)
+#define LANDLOCK_RULE_NET_PORT 2
+struct landlock_net_port_attr {
+  __u64 allowed_access;
+  __u64 port;
+};
+#endif
+
+#ifdef LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+typedef struct landlock_ruleset_attr ruleset_attr_t;
+#else
+// Headers older than Linux 6.12 define struct landlock_ruleset_attr without the scoped field.
+#define LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
+#define LANDLOCK_SCOPE_SIGNAL (1ULL << 1)
+typedef struct {
+  __u64 handled_access_fs;
+  __u64 handled_access_net;
+  __u64 scoped;
+} ruleset_attr_t;
+#endif
+
 // Minimum ABI for TCP connect rules (Linux 6.7).
 #define LANDLOCK_ABI_NET 4
 // Minimum ABI for scoping abstract Unix sockets and signals (Linux 6.12).
@@ -60,7 +96,7 @@ int apply_landlock(const char* ports) {
             LANDLOCK_ABI_NET, abi);
     return 1;
   }
-  struct landlock_ruleset_attr attr = {
+  ruleset_attr_t attr = {
     .handled_access_net = LANDLOCK_ACCESS_NET_CONNECT_TCP,
     // Older kernels accept the full-size struct as long as unknown fields are zero.
     .scoped = abi >= LANDLOCK_ABI_SCOPE ? LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL : 0,

@@ -4,6 +4,7 @@
 #include <stdio.h>
 
 #ifdef __linux__
+#include <asm/unistd.h>
 #include <errno.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -21,6 +22,10 @@
 #define NATIVE_ARCH AUDIT_ARCH_AARCH64
 #else
 #error "Unsupported architecture"
+#endif
+// musl's <sys/syscall.h> doesn't pull in <asm/unistd.h>, and very old headers may lack this anyway.
+#if defined(__x86_64__) && !defined(__X32_SYSCALL_BIT)
+#define __X32_SYSCALL_BIT 0x40000000
 #endif
 #ifndef __NR_io_uring_setup
 #define __NR_io_uring_setup 425
