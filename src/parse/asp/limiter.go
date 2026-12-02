@@ -23,12 +23,13 @@ func newLimiter(n int) *limiter {
 // Start acquires a slot to begin a new parse. It yields to anything waiting to resume, unless the context
 // indicates that we are parsing on behalf of an in-progress parse (which is therefore waiting on us), in
 // which case we acquire with the same priority as resuming it.
-func (l *limiter) Start(ctx context.Context) {
+func (l *limiter) Start(ctx context.Context) context.Context {
 	if isWithinParse(ctx) {
 		l.acquire(&l.resume)
-	} else {
-		l.acquire(&l.start)
-	}
+		return ctx
+	} 
+	l.acquire(&l.start)
+	return withinParse(ctx)
 }
 
 // Acquire reacquires a slot to resume in-progress work. It takes priority over Start.
@@ -82,7 +83,7 @@ func (w *waitQueue) pop() chan struct{} {
 		return nil
 	}
 	ch := (*w)[0]
-	(*w)[0] = nil
+	(*w)[0] = nil  // Nil out so it's no longer referenced by the slice's backing array
 	*w = (*w)[1:]
 	return ch
 }

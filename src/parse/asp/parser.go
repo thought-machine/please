@@ -77,17 +77,11 @@ func (p *Parser) MustLoadBuiltins(filename string, contents []byte) {
 	}
 }
 
-// start acquires a parser slot for a new parse. The caller must call p.limiter.Release() when done.
-func (p *Parser) start(ctx context.Context) context.Context {
-	p.limiter.Start(ctx)
-	return withinParse(ctx)
-}
-
 // ParseFile parses the contents of a single file in the BUILD language.
 // It returns true if the call was deferred at some point awaiting  target to build,
 // along with any error encountered.
 func (p *Parser) ParseFile(ctx context.Context, pkg *core.Package, label, dependent *core.BuildLabel, fs iofs.FS, filename string) error {
-	ctx = p.start(ctx)
+	ctx = p.limiter.Start(ctx)
 	defer p.limiter.Release()
 
 	statements, err := p.parse(fs, filename)
@@ -104,7 +98,7 @@ func (p *Parser) ParseFile(ctx context.Context, pkg *core.Package, label, depend
 
 // PreloadSubinclude pre-registers a preload, forcing us to build any transitive preloads before we move on
 func (p *Parser) PreloadSubinclude(ctx context.Context, label core.BuildLabel) error {
-	ctx = p.start(ctx)
+	ctx = p.limiter.Start(ctx)
 	defer p.limiter.Release()
 
 	// This is a throw away scope. We're just doing this to avoid race conditions setting this on the main scope.
@@ -120,7 +114,7 @@ func (p *Parser) PreloadSubinclude(ctx context.Context, label core.BuildLabel) e
 // The first return value is true if parsing succeeds - if the error is still non-nil
 // that indicates that interpretation failed.
 func (p *Parser) ParseReader(ctx context.Context, pkg *core.Package, r io.ReadSeeker, forLabel, dependent *core.BuildLabel) (bool, error) {
-	ctx = p.start(ctx)
+	ctx = p.limiter.Start(ctx)
 	defer p.limiter.Release()
 
 	stmts, err := p.parseAndHandleErrors(r)
