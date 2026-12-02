@@ -27,7 +27,7 @@ func (l *limiter) Start(ctx context.Context) context.Context {
 	if isWithinParse(ctx) {
 		l.acquire(&l.resume)
 		return ctx
-	} 
+	}
 	l.acquire(&l.start)
 	return withinParse(ctx)
 }
@@ -83,7 +83,7 @@ func (w *waitQueue) pop() chan struct{} {
 		return nil
 	}
 	ch := (*w)[0]
-	(*w)[0] = nil  // Nil out so it's no longer referenced by the slice's backing array
+	(*w)[0] = nil // Nil out so it's no longer referenced by the slice's backing array
 	*w = (*w)[1:]
 	return ch
 }
