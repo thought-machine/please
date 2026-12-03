@@ -32,7 +32,17 @@ func TestParseJUnitXMLResultsOneSuccessfulTest(t *testing.T) {
 	testCase := testSuite.TestCases[0]
 
 	assert.NotNil(t, testCase.Success())
-	assert.Equal(t, 500*time.Millisecond, *testCase.Duration())
+	assert.Equal(t, 500*time.Millisecond, testCase.Duration())
+}
+
+func TestParseJUnitXMLResultsFailureDuration(t *testing.T) {
+	sample := []byte(`<testcase name="case" time="0.5"><failure message="boom" type="AssertionError"></failure></testcase>`)
+	testSuites, err := parseJUnitXMLTestResults(sample)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, len(testSuites.TestSuites))
+	testCase := testSuites.TestSuites[0].TestCases[0]
+	assert.Nil(t, testCase.Success())
+	assert.Equal(t, 500*time.Millisecond, testCase.Duration())
 }
 
 func TestUpload(t *testing.T) {
@@ -86,12 +96,12 @@ func xmlTestScenario() *core.BuildTarget {
 				Name:      "TestAcquireRepoLock",
 				Executions: []core.TestExecution{
 					{
-						Duration: &duration,
+						Duration: duration,
 						Failure:  &core.TestResultFailure{},
 						Stdout:   "failure out",
 					},
 					{
-						Duration: &duration,
+						Duration: duration,
 						Stdout:   "success out",
 					},
 				},
@@ -101,7 +111,7 @@ func xmlTestScenario() *core.BuildTarget {
 				Name:      "TestReadLastOperationFailure",
 				Executions: []core.TestExecution{
 					{
-						Duration: &duration,
+						Duration: duration,
 						Failure:  &core.TestResultFailure{},
 						Stdout:   "failure out",
 					},
@@ -112,7 +122,7 @@ func xmlTestScenario() *core.BuildTarget {
 				Name:      "TestReadLastOperation",
 				Executions: []core.TestExecution{
 					{
-						Duration: &duration,
+						Duration: duration,
 						Stdout:   "out",
 					},
 				},

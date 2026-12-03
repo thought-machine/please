@@ -313,7 +313,7 @@ func formatTestExecution(execution core.TestExecution, detailed bool) string {
 		return "${BOLD_CYAN}ERROR${RESET}"
 	}
 	if execution.Failure != nil {
-		return "${BOLD_RED}FAIL${RESET} " + maybeToString(execution.Duration)
+		return "${BOLD_RED}FAIL${RESET} " + formatTestDuration(execution.Duration)
 	}
 	if execution.Skip != nil {
 		if detailed {
@@ -322,13 +322,10 @@ func formatTestExecution(execution core.TestExecution, detailed bool) string {
 		// Not usually interesting to have a duration when we did no work.
 		return "${BOLD_YELLOW}SKIP${RESET}"
 	}
-	return "${BOLD_GREEN}PASS${RESET} " + maybeToString(execution.Duration)
+	return "${BOLD_GREEN}PASS${RESET} " + formatTestDuration(execution.Duration)
 }
 
-func maybeToString(duration *time.Duration) string {
-	if duration == nil {
-		return ""
-	}
+func formatTestDuration(duration time.Duration) string {
 	return fmt.Sprintf(" ${BOLD_WHITE}%s${RESET}", duration.Round(testDurationGranularity))
 }
 

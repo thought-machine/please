@@ -68,7 +68,7 @@ func TestAdd(t *testing.T) {
 				Name:      "someTest",
 				Executions: []TestExecution{
 					{
-						Duration: &duration10,
+						Duration: duration10,
 					},
 				},
 			},
@@ -81,7 +81,7 @@ func TestAdd(t *testing.T) {
 				Name:      "someTest",
 				Executions: []TestExecution{
 					{
-						Duration: &duration20,
+						Duration: duration20,
 					},
 				},
 			},
@@ -90,7 +90,7 @@ func TestAdd(t *testing.T) {
 				Name:      "someTest2",
 				Executions: []TestExecution{
 					{
-						Duration: &duration20,
+						Duration: duration20,
 					},
 				},
 			},
@@ -111,7 +111,7 @@ func TestAdd(t *testing.T) {
 
 	success := testCase.Success()
 
-	assert.Equal(t, &duration10, success.Duration)
+	assert.Equal(t, duration10, success.Duration)
 
 	testCase = suite1.TestCases[1]
 
@@ -120,7 +120,7 @@ func TestAdd(t *testing.T) {
 
 	success = testCase.Success()
 
-	assert.Equal(t, &duration20, success.Duration)
+	assert.Equal(t, duration20, success.Duration)
 }
 
 func TestOrderedFiles(t *testing.T) {

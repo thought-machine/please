@@ -169,28 +169,26 @@ func appendResult(test jUnitXMLTest, results *core.TestCase) {
 }
 
 func appendFailure(test jUnitXMLTest, results *core.TestCase, failure jUnitXMLFailure) {
-	d := time.Duration(test.Time)
 	results.Executions = append(results.Executions, core.TestExecution{
 		Failure: &core.TestResultFailure{
 			Message:   failure.Message,
 			Type:      failure.Type,
 			Traceback: failure.Traceback,
 		},
-		Duration: &d,
+		Duration: test.Duration(),
 		Stdout:   test.Stdout,
 		Stderr:   test.Stderr,
 	})
 }
 
 func appendFlakyFailure(test jUnitXMLTest, results *core.TestCase, flake jUnitXMLFlaky) {
-	d := time.Duration(test.Time)
 	results.Executions = append(results.Executions, core.TestExecution{
 		Failure: &core.TestResultFailure{
 			Message:   flake.Message,
 			Type:      flake.Type,
 			Traceback: flake.Traceback,
 		},
-		Duration: &d,
+		Duration: test.Duration(),
 		Stdout:   test.Stdout,
 		Stderr:   test.Stderr,
 	})
@@ -209,14 +207,13 @@ func appendFlakyError(test jUnitXMLTest, results *core.TestCase, flake jUnitXMLF
 }
 
 func appendRerunFailure(test jUnitXMLTest, results *core.TestCase, flake jUnitXMLRerunFailure) {
-	d := time.Duration(test.Time)
 	results.Executions = append(results.Executions, core.TestExecution{
 		Failure: &core.TestResultFailure{
 			Message:   flake.Message,
 			Type:      flake.Type,
 			Traceback: flake.Traceback,
 		},
-		Duration: &d,
+		Duration: test.Duration(),
 		Stdout:   test.Stdout,
 		Stderr:   test.Stderr,
 	})
@@ -257,9 +254,8 @@ func appendSkipped(test jUnitXMLTest, results *core.TestCase, skipped jUnitXMLSk
 }
 
 func appendSuccess(test jUnitXMLTest, results *core.TestCase) {
-	duration := test.Duration()
 	results.Executions = append(results.Executions, core.TestExecution{
-		Duration: &duration,
+		Duration: test.Duration(),
 		Stdout:   test.Stdout,
 		Stderr:   test.Stderr,
 	})
@@ -663,7 +659,7 @@ func toXMLTestCase(result core.TestCase, storeOutputOnSuccess bool) jUnitXMLTest
 						Type:      execution.Failure.Type,
 					})
 				}
-				if !setDuration && execution.Duration != nil {
+				if !setDuration {
 					testcase.Time = execution.Duration.Seconds()
 					setDuration = true
 				}

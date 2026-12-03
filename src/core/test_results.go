@@ -216,15 +216,15 @@ func (testCase *TestCase) Errors() []TestExecution {
 	return errors
 }
 
-// Duration calculates how long the test case took to run to success or failure (or nil if skipped or abnormal exit).
-func (testCase *TestCase) Duration() *time.Duration {
+// Duration calculates how long the test case took to run to success or failure (or zero if skipped or abnormal exit).
+func (testCase *TestCase) Duration() time.Duration {
 	if testCase.Success() != nil {
 		return testCase.Success().Duration
 	} else if failures := testCase.Failures(); len(failures) > 0 {
 		return failures[0].Duration
 	}
 	// Unable to determine duration of this test case.
-	return nil
+	return 0
 }
 
 // TestCases is named so we can add a method to it.
@@ -248,7 +248,7 @@ type TestExecution struct {
 	Skip     *TestResultSkip    // The reason for skipping the test, if it was skipped
 	Stdout   string             // Standard output during test
 	Stderr   string             // Standard error during test
-	Duration *time.Duration     // How long the test took (if it did not fail abnormally)
+	Duration time.Duration      // How long the test took (if it did not fail abnormally)
 }
 
 // TestResultFailure stores the information related to the failure - stack trace, exception type etc.

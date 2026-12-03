@@ -468,7 +468,7 @@ func parseTestOutput(stdout string, stderr string, runError error, duration time
 					Name: target.Test.Results.Name,
 					Executions: []core.TestExecution{
 						{
-							Duration: &duration,
+							Duration: duration,
 							Stdout:   stdout,
 							Stderr:   stderr,
 							Error: &core.TestResultFailure{
@@ -494,7 +494,7 @@ func parseTestOutput(stdout string, stderr string, runError error, duration time
 							Name: target.Test.Results.Name,
 							Executions: []core.TestExecution{
 								{
-									Duration: &duration,
+									Duration: duration,
 									Stdout:   stdout,
 									Stderr:   stderr,
 								},
