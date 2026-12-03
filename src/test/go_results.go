@@ -36,8 +36,11 @@ func parseGoTestResults(data []byte) (core.TestSuite, error) {
 		suite.Properties[prop.Name] = prop.Value
 	}
 	for _, test := range pkg.Tests {
+		// Take a copy of the duration; pointing into test would retain the entire struct
+		// (including all its output lines) for as long as the results are alive.
+		duration := test.Duration
 		execution := core.TestExecution{
-			Duration: &test.Duration,
+			Duration: &duration,
 		}
 		output := strings.TrimSpace(strings.Join(test.Output, "\n"))
 		switch test.Result {
