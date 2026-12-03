@@ -3,6 +3,7 @@
 package test
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/xml"
@@ -416,9 +417,24 @@ type unitTestXMLFailure struct {
 func WriteResultsToFileOrDie(graph *core.BuildGraph, filename string, storeOutputOnSuccess bool) {
 	if err := os.MkdirAll(filepath.Dir(filename), core.DirPermissions); err != nil {
 		log.Fatalf("Failed to create directory for test output")
-	} else if err = os.WriteFile(filename, mustSerialiseResults(graph, storeOutputOnSuccess), 0644); err != nil {
+	} else if err := writeResultsToFile(graph, filename, storeOutputOnSuccess); err != nil {
 		log.Fatalf("Failed to write XML to %s: %s", filename, err)
 	}
+}
+
+func writeResultsToFile(graph *core.BuildGraph, filename string, storeOutputOnSuccess bool) error {
+	f, err := os.Create(filename)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	if err := serialiseResults(w, graph, storeOutputOnSuccess); err != nil {
+		return err
+	} else if err := w.Flush(); err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // SerialiseResultsToXML serialises some test results to the "standard" XML format.
@@ -470,41 +486,57 @@ func uploadResults(target *core.BuildTarget, url string, gzipped, storeOutputOnS
 	return nil
 }
 
-// mustSerialiseResults serialises all test results into XML.
-func mustSerialiseResults(graph *core.BuildGraph, storeOutputOnSuccess bool) []byte {
-	xmlTestResults := jUnitXMLTestSuites{}
-	xmlTestResults.XMLName.Local = "testsuites"
-
-	// Collapse any testsuite with the same name
-	xmlSuites := make(map[string]*jUnitXMLTestSuite)
+// serialiseResults serialises all test results into XML, writing them to the given writer.
+// The results are streamed one test suite at a time to avoid holding the entire output in memory at
+// once, which can be very large for big test runs.
+func serialiseResults(w io.Writer, graph *core.BuildGraph, storeOutputOnSuccess bool) error {
+	// Group targets by test suite name first, since we collapse any test suites with the same name together.
+	// This is cheap since we only collect pointers to the targets here.
+	var names []string
+	suites := map[string][]*core.BuildTarget{}
+	var totalTime float64
 	for _, target := range graph.AllTargets() {
 		if target.IsTest() && target.Test.Results != nil {
 			testSuite := target.Test.Results
 			if len(testSuite.TestCases) > 0 {
-				xmlTestSuite := toXMLTestSuite(testSuite, storeOutputOnSuccess)
 				name := testSuite.JavaStyleName()
-				if suite, present := xmlSuites[name]; present {
-					suite.Tests += xmlTestSuite.Tests
-					suite.Errors += xmlTestSuite.Errors
-					suite.Failures += xmlTestSuite.Failures
-					suite.Skipped += xmlTestSuite.Skipped
-					suite.Time += xmlTestSuite.Time
-					suite.TestCases = append(suite.TestCases, xmlTestSuite.TestCases...)
-				} else {
-					xmlSuites[name] = xmlTestSuite
+				if _, present := suites[name]; !present {
+					names = append(names, name)
 				}
+				suites[name] = append(suites[name], target)
 			}
-			xmlTestResults.Time += testSuite.Duration.Seconds()
+			totalTime += testSuite.Duration.Seconds()
 		}
 	}
-	for _, xmlTestSuite := range xmlSuites {
-		xmlTestResults.TestSuites = append(xmlTestResults.TestSuites, xmlTestSuite)
+	enc := xml.NewEncoder(w)
+	enc.Indent("", "    ")
+	start := xml.StartElement{
+		Name: xml.Name{Local: "testsuites"},
+		Attr: []xml.Attr{{Name: xml.Name{Local: "time"}, Value: strconv.FormatFloat(totalTime, 'g', -1, 64)}},
 	}
-	b, err := xml.MarshalIndent(xmlTestResults, "", "    ")
-	if err != nil {
-		log.Fatalf("Failed to serialise XML: %s", err)
+	if err := enc.EncodeToken(start); err != nil {
+		return err
 	}
-	return b
+	for _, name := range names {
+		targets := suites[name]
+		suite := toXMLTestSuite(targets[0].Test.Results, storeOutputOnSuccess)
+		for _, target := range targets[1:] {
+			xmlTestSuite := toXMLTestSuite(target.Test.Results, storeOutputOnSuccess)
+			suite.Tests += xmlTestSuite.Tests
+			suite.Errors += xmlTestSuite.Errors
+			suite.Failures += xmlTestSuite.Failures
+			suite.Skipped += xmlTestSuite.Skipped
+			suite.Time += xmlTestSuite.Time
+			suite.TestCases = append(suite.TestCases, xmlTestSuite.TestCases...)
+		}
+		if err := enc.Encode(suite); err != nil {
+			return err
+		}
+	}
+	if err := enc.EncodeToken(start.End()); err != nil {
+		return err
+	}
+	return enc.Close()
 }
 
 func toXMLProperties(props map[string]string, cached bool) jUnitXMLProperties {

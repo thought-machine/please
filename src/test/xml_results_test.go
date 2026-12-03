@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,3 +156,44 @@ const expectedWithSuccessOutput = `<testsuites name="//src/core:lock_test" time=
         </testcase>
     </testsuite>
 </testsuites>`
+
+func TestSerialiseResults(t *testing.T) {
+	graph := core.NewGraph()
+	graph.AddTarget(xmlTestScenario())
+	// This has the same package & name as the one above, so should get collapsed into the same test suite.
+	duplicate := xmlTestScenario()
+	duplicate.Label = core.ParseBuildLabel("///subrepo//src/core:lock_test", "")
+	graph.AddTarget(duplicate)
+	other := xmlTestScenario()
+	other.Label = core.ParseBuildLabel("//src/core:other_test", "")
+	other.Test.Results.Name = "other_test"
+	graph.AddTarget(other)
+	// Non-test targets and tests without results shouldn't appear
+	graph.AddTarget(core.NewBuildTarget(core.ParseBuildLabel("//src/core:core", "")))
+	noResults := core.NewBuildTarget(core.ParseBuildLabel("//src/core:no_results_test", ""))
+	noResults.Test = new(core.TestFields)
+	graph.AddTarget(noResults)
+
+	var buf bytes.Buffer
+	assert.NoError(t, serialiseResults(&buf, graph, false))
+	assert.True(t, bytes.HasPrefix(buf.Bytes(), []byte(`<testsuites time="3">`)))
+
+	suites, err := parseJUnitXMLTestResults(buf.Bytes())
+	assert.NoError(t, err)
+	assert.Equal(t, 2, len(suites.TestSuites))
+	lockTest := suites.TestSuites[0]
+	assert.Equal(t, "lock_test", lockTest.Name)
+	assert.Equal(t, 2*len(xmlTestScenario().Test.Results.TestCases), len(lockTest.TestCases))
+	assert.Equal(t, 2*time.Second, lockTest.Duration)
+	assert.Equal(t, "other_test", suites.TestSuites[1].Name)
+	// Output of failures should be preserved, but not of successes.
+	assert.Equal(t, "", lockTest.TestCases[0].Success().Stdout)
+	assert.Equal(t, "failure out", lockTest.TestCases[1].Executions[0].Stdout)
+
+	// Should be equivalent to serialising the individual results.
+	buf.Reset()
+	graph = core.NewGraph()
+	graph.AddTarget(xmlTestScenario())
+	assert.NoError(t, serialiseResults(&buf, graph, true))
+	assert.Equal(t, `<testsuites time="1">`+strings.TrimPrefix(expectedWithSuccessOutput, `<testsuites name="//src/core:lock_test" time="1">`), buf.String())
+}

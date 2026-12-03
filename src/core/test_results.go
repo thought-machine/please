@@ -121,6 +121,21 @@ func (testSuite *TestSuite) Skips() int {
 	return skips
 }
 
+// DiscardSuccessOutput drops the stdout & stderr of any executions that did not fail or error.
+// This output can be very large in aggregate and is only needed in a few cases (e.g. when the user
+// wants to see the output of passing tests), so callers should discard it when it won't be used to
+// avoid retaining it for the lifetime of the build.
+func (testSuite *TestSuite) DiscardSuccessOutput() {
+	for i := range testSuite.TestCases {
+		for j := range testSuite.TestCases[i].Executions {
+			if execution := &testSuite.TestCases[i].Executions[j]; execution.Failure == nil && execution.Error == nil {
+				execution.Stdout = ""
+				execution.Stderr = ""
+			}
+		}
+	}
+}
+
 // Add puts test cases together if they have the same name and classname, allowing callers to treat
 // multiple test cases as if they were merely multiple executions of the same test.
 func (testSuite *TestSuite) Add(cases ...TestCase) {
