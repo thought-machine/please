@@ -1,8 +1,23 @@
 # please_sandbox
 
 > [!CAUTION]
-> The Please Sandbox is not a security boundary. It is not designed to run untrusted or malicious
-> code.
+> The Please Sandbox isolates builds and tests from each other and from the host, to keep them
+> hermetic and to stop them interfering with things by accident. Its restrictions are enforced by
+> the kernel, so a process can't simply opt out of them, but it has not been hardened against
+> deliberately malicious code and should not yet be relied on as a security boundary. In particular:
+>
+> - the host filesystem stays readable, apart from paths hidden with `SANDBOX_DIRS`;
+> - only the root mount is made read-only; other filesystems mounted below it (e.g.
+>   `/run/user/<uid>`, a separate `/home`, or `/tmp` when `TMP_DIR` is under it) stay writable;
+> - if `SANDBOX_UID_MAP` maps the user to root inside the sandbox, the sandboxed process keeps its
+>   capabilities and can undo the sandbox's mounts, e.g. remount `/` read-write or unmount the
+>   directories hidden by `SANDBOX_DIRS`;
+> - Unix sockets on the filesystem (e.g. `/var/run/docker.sock`) stay reachable, and could give
+>   access to the network or the host;
+> - apart from the `SANDBOX_CONNECT_PORTS` filter, there's no seccomp filter, so the sandboxed
+>   process can reach the whole kernel API, including creating further user namespaces;
+> - with `SANDBOX_CONNECT_PORTS`, only outbound TCP is restricted (see
+>   [Restricting TCP connections](#restricting-tcp-connections)).
 
 `please_sandbox` is a wrapper that allows running a given binary in Linux namespaces. By default, it
 creates PID, IPC, UTS, user, mount and network namespaces. It also does a bunch of things on the
@@ -28,6 +43,35 @@ mount namespace notes below).
 When the network namespace is used, the loopback interface is brought up with an additional IP
 address, which defaults to 10.1.1.1. The `SANDBOX_LOCAL_IP` environment variable can be used
 to change this IP, and setting it to the empty string disables the extra address entirely.
+
+## Restricting TCP connections
+
+When the network namespace is shared (`SHARE_NETWORK=1`), setting `SANDBOX_CONNECT_PORTS` to a
+comma-separated list of ports (e.g. `443,8080`) restricts outbound TCP connections to those ports.
+Setting it to the empty string blocks all outbound TCP connections; leaving it unset applies no
+restriction. It's ignored when the sandbox creates its own network namespace, since nothing outside
+it is reachable then anyway.
+
+This uses [Landlock](https://docs.kernel.org/userspace-api/landlock.html), which requires Linux 6.7
+or later; the sandbox fails rather than running unrestricted on older kernels. It also:
+
+- sets `PR_SET_NO_NEW_PRIVS`, so setuid binaries and file capabilities have no effect;
+- installs a seccomp filter that only allows Unix, TCP, UDP and `NETLINK_ROUTE` sockets (so other
+  protocols such as MPTCP or SCTP can't bypass the TCP rules), blocks `io_uring` and kills any
+  process making syscalls via another ABI (e.g. 32-bit binaries);
+- makes TCP Fast Open via `MSG_FASTOPEN` fail with `EOPNOTSUPP` (as if disabled by sysctl), even to
+  allowed ports, since older kernels don't apply Landlock's rules to it; clients should fall back
+  to `connect()`;
+- on Linux 6.12 or later, prevents connecting to abstract Unix sockets and signalling processes
+  outside the sandbox.
+
+Note what this does **not** restrict:
+
+- UDP is unrestricted (including DNS and QUIC);
+- binding and listening on TCP ports is unrestricted;
+- Unix sockets on the filesystem (e.g. `/var/run/docker.sock`) are reachable, and a process
+  listening on one may proxy connections elsewhere;
+- allowed ports are allowed to any destination address.
 
 ## Using the knobs with Please
 
