@@ -80,6 +80,9 @@ func test(state *core.BuildState, label core.BuildLabel, target *core.BuildTarge
 		results.Package = strings.ReplaceAll(target.Label.PackageName, "/", ".")
 		results.Name = target.Label.Name
 		results.Cached = true
+		if !keepSuccessOutput(state) {
+			results.DiscardSuccessOutput()
+		}
 		if err != nil {
 			log.Warningf("Failed to parse cached test file (for %v), Rerunning test. %w", target.Label, err)
 			state.Cache.Clean(target)
@@ -199,7 +202,7 @@ func test(state *core.BuildState, label core.BuildLabel, target *core.BuildTarge
 	if state.NumTestRuns == 1 {
 		var results core.TestSuite
 		results, coverage = doFlakeRun(state, target, run, runRemotely)
-		target.AddTestResults(results)
+		addTestResults(state, target, results)
 
 		outs := moveOutputFiles(target.Test.Results, coverage)
 
@@ -212,13 +215,13 @@ func test(state *core.BuildState, label core.BuildLabel, target *core.BuildTarge
 			state.LogTestRunning(target, run, core.TargetTesting, "Testing...")
 			var results core.TestSuite
 			results, coverage = doTest(state, target, runRemotely, 1) // Sequential tests re-use run 1's test dir
-			target.AddTestResults(results)
+			addTestResults(state, target, results)
 		}
 	} else {
 		state.LogTestRunning(target, run, core.TargetTesting, "Testing...")
 		var results core.TestSuite
 		results, coverage = doTest(state, target, runRemotely, run)
-		target.AddTestResults(results)
+		addTestResults(state, target, results)
 	}
 
 	logTargetResults(state, target, coverage, run)
@@ -242,6 +245,19 @@ func retrieveFromCache(state *core.BuildState, target *core.BuildTarget, hash []
 		return true // got from cache
 	}
 	return false
+}
+
+// keepSuccessOutput returns true if we need to retain the output of successful tests.
+func keepSuccessOutput(state *core.BuildState) bool {
+	return state.ShowTestOutput || state.Config.Test.StoreTestOutputOnSuccess
+}
+
+// addTestResults adds a set of results to the target, discarding any output that won't be needed later.
+func addTestResults(state *core.BuildState, target *core.BuildTarget, results core.TestSuite) {
+	if !keepSuccessOutput(state) {
+		results.DiscardSuccessOutput()
+	}
+	target.AddTestResults(results)
 }
 
 // doFlakeRun runs a test repeatably until it succeeds or exceeds the max number of flakes for the test
@@ -452,7 +468,7 @@ func parseTestOutput(stdout string, stderr string, runError error, duration time
 					Name: target.Test.Results.Name,
 					Executions: []core.TestExecution{
 						{
-							Duration: &duration,
+							Duration: duration,
 							Stdout:   stdout,
 							Stderr:   stderr,
 							Error: &core.TestResultFailure{
@@ -478,7 +494,7 @@ func parseTestOutput(stdout string, stderr string, runError error, duration time
 							Name: target.Test.Results.Name,
 							Executions: []core.TestExecution{
 								{
-									Duration: &duration,
+									Duration: duration,
 									Stdout:   stdout,
 									Stderr:   stderr,
 								},
