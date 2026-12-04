@@ -1,3 +1,9 @@
+Version 17.37.0
+---------------
+    * Parsing prioritises existing work over starting new work (#3686)
+	* Reduce memory usage related to tests (#3687)
+    * Sandbox now takes a `SANDBOX_CONNECT_PORTS` option using Landlock (#3682)
+
 Version 17.36.1
 ---------------
     * Revert "Remove parse limiter (#3678)" (#3683)
