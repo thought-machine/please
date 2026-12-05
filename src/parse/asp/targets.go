@@ -347,6 +347,10 @@ func addEnv(s *scope, arg pyObject, target *core.BuildTarget) {
 	envPy, ok := asDict(arg)
 	s.Assert(ok, "env must be a dict")
 
+	if len(envPy) == 0 {
+		return
+	}
+
 	env := make(map[string]string, len(envPy))
 	for name, val := range envPy {
 		v, ok := val.(pyString)
