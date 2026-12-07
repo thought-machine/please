@@ -305,10 +305,10 @@ func populateTarget(s *scope, t *core.BuildTarget, args []pyObject) {
 	addMaybeNamedSecret(s, "secrets", args[secretsBuildRuleArgIdx], t.AddSecret, t.AddNamedSecret, t, true)
 	addProvides(s, "provides", args[providesBuildRuleArgIdx], t)
 	if f := callbackFunction(s, "pre_build", args[preBuildBuildRuleArgIdx], 1, "argument"); f != nil {
-		t.PreBuildFunction = &preBuildFunction{f: f, s: s}
+		t.PreBuildFunction = &preBuildFunction{f: f, config: s.config}
 	}
 	if f := callbackFunction(s, "post_build", args[postBuildBuildRuleArgIdx], 2, "arguments"); f != nil {
-		t.PostBuildFunction = &postBuildFunction{f: f, s: s}
+		t.PostBuildFunction = &postBuildFunction{f: f, config: s.config}
 	}
 
 	if t.IsTest() {
@@ -346,6 +346,10 @@ func addEntryPoints(s *scope, arg pyObject, target *core.BuildTarget) {
 func addEnv(s *scope, arg pyObject, target *core.BuildTarget) {
 	envPy, ok := asDict(arg)
 	s.Assert(ok, "env must be a dict")
+
+	if len(envPy) == 0 {
+		return
+	}
 
 	env := make(map[string]string, len(envPy))
 	for name, val := range envPy {
@@ -619,16 +623,16 @@ func callbackFunction(s *scope, name string, obj pyObject, requiredArguments int
 
 // A preBuildFunction implements the core.PreBuildFunction interface
 type preBuildFunction struct {
-	f *pyFunc
-	s *scope
+	f      *pyFunc
+	config *pyConfig
 }
 
 func (f *preBuildFunction) Call(target *core.BuildTarget) error {
 	// Callbacks run during the build, long after the parse that defined them; there is no parse in
 	// flight to inherit a context from.
 	s := f.f.scope.NewPackagedScope(context.Background(), f.f.scope.state.Graph.PackageOrDie(target.Label), 1)
-	s.config = f.s.config
-	s.Set("CONFIG", f.s.config)
+	s.config = f.config
+	s.Set("CONFIG", f.config)
 	s.Callback = true
 	s.Set(f.f.args[0], pyString(target.Label.Name))
 	_, err := s.interpreter.interpretStatements(s, f.f.code)
@@ -641,16 +645,16 @@ func (f *preBuildFunction) String() string {
 
 // A postBuildFunction implements the core.PostBuildFunction interface
 type postBuildFunction struct {
-	f *pyFunc
-	s *scope
+	f      *pyFunc
+	config *pyConfig
 }
 
 func (f *postBuildFunction) Call(target *core.BuildTarget, output string) error {
 	// Callbacks run during the build, long after the parse that defined them; there is no parse in
 	// flight to inherit a context from.
 	s := f.f.scope.NewPackagedScope(context.Background(), f.f.scope.state.Graph.PackageOrDie(target.Label), 2)
-	s.config = f.s.config
-	s.Set("CONFIG", f.s.config)
+	s.config = f.config
+	s.Set("CONFIG", f.config)
 	s.Callback = true
 	s.Set(f.f.args[0], pyString(target.Label.Name))
 	s.Set(f.f.args[1], fromStringList(strings.Split(strings.TrimSpace(output), "\n")))
