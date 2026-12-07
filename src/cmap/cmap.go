@@ -10,6 +10,7 @@ package cmap
 
 import (
 	"fmt"
+	"iter"
 	"sync"
 )
 
@@ -53,12 +54,6 @@ func (m *Map[K, V]) Add(key K, val V) bool {
 	return m.shards[m.hasher(key)&m.mask].Set(key, val, false)
 }
 
-// AddOrGet either adds a new item (if the key doesn't exist, calling the given function to create it) or gets the existing one.
-// It returns true if the item was inserted, false if it already existed (in which case it won't be inserted)
-func (m *Map[K, V]) AddOrGet(key K, f func() V) (V, bool) {
-	return m.shards[m.hasher(key)&m.mask].LazySet(key, f)
-}
-
 // Set is the equivalent of `map[key] = val`.
 // It always overwrites any key that existed before.
 func (m *Map[K, V]) Set(key K, val V) {
@@ -67,21 +62,25 @@ func (m *Map[K, V]) Set(key K, val V) {
 
 // Get returns the value corresponding to the given key, or its zero value if the key doesn't exist in the map.
 func (m *Map[K, V]) Get(key K) V {
-	v, _, _ := m.shards[m.hasher(key)&m.mask].Get(key)
-	return v
+	return m.shards[m.hasher(key)&m.mask].Get(key)
 }
 
 func (m *Map[K, V]) Contains(key K) bool {
 	return m.shards[m.hasher(key)&m.mask].Contains(key)
 }
 
-// GetOrWait returns the value or, if the key isn't present, a channel that it can be waited
-// on for. The caller will need to call Get again after the channel closes.
-// If the channel is non-nil, then val will exist in the map; otherwise it will have its zero value.
-// The third return value is true if this is the first call that is awaiting this key.
-// It's always false if the key exists.
+// Update performs an update on the given item in-place.
+// The given function is given the old value (which will be the zero value if it isn't present) and should return the new value.
+// The function should not attempt to modify the map further.
+func (m *Map[K, V]) Update(key K, update func(V) V) V {
+	return m.shards[m.hasher(key)&m.mask].Update(key, update)
+}
+
+// GetOrWait returns the value corresponding to this key. If it is not present, a channel is returned that can
+// be waited upon for the item to exist.
+// The final return value indicates whether this is the first request for this item.
 func (m *Map[K, V]) GetOrWait(key K) (val V, wait <-chan struct{}, first bool) {
-	return m.shards[m.hasher(key)&m.mask].Get(key)
+	return m.shards[m.hasher(key)&m.mask].GetOrWait(key)
 }
 
 // Values returns a slice of all the current values in the map.
@@ -92,6 +91,22 @@ func (m *Map[K, V]) Values() []V {
 		ret = append(ret, m.shards[i].Values()...)
 	}
 	return ret
+}
+
+// Items returns an iterator over each key-value pair in the map, not including anything that is still waiting to be inserted.
+// They are returned in no particular order. No particular consistency guarantees are made.
+// The caller is allowed to modify the map during iteration, although no guarantee is made about whether those
+// modifications will become visible during this iteration.
+func (m *Map[K, V]) Items() iter.Seq2[K, V] {
+	return func(yield func(K, V) bool) {
+		for i := range len(m.shards) {
+			for _, item := range m.shards[i].Items() {
+				if !yield(item.Key, item.Val) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // An awaitableValue represents a value in the map & an awaitable channel for it to exist.
@@ -130,32 +145,19 @@ func (s *shard[K, V]) Set(key K, val V, overwrite bool) bool {
 	return true
 }
 
-// LazySet is like Set but calls the given function to construct the object only if needed.
-// It also returns the value that is now set in the map (whether overwritten or not).
-func (s *shard[K, V]) LazySet(key K, f func() V) (V, bool) {
-	s.l.Lock()
-	defer s.l.Unlock()
-	if existing, present := s.m[key]; present {
-		if existing.Wait == nil {
-			return existing.Val, false // already added
-		}
-		// Hasn't been added, but something is waiting for it to be.
-		v := f()
-		s.m[key] = awaitableValue[V]{Val: v}
-		close(existing.Wait)
-		existing.Wait = nil
-		return v, true
-	}
-	v := f()
-	s.m[key] = awaitableValue[V]{Val: v}
-	return v, true
+// Get returns the value for a key, or its zero value if it isn't present.
+// Unlike Get it never inserts anything, so it's safe for callers that only want to read.
+func (s *shard[K, V]) Get(key K) V {
+	s.l.RLock()
+	defer s.l.RUnlock()
+	return s.m[key].Val
 }
 
-// Get returns the value for a key or, if not present, a channel that it can be waited
+// GetOrWait returns the value for a key or, if not present, a channel that it can be waited
 // on for.
 // Exactly one of the target or channel will be returned.
 // The third value is true if it is the first call that is waiting on this value.
-func (s *shard[K, V]) Get(key K) (val V, wait <-chan struct{}, first bool) {
+func (s *shard[K, V]) GetOrWait(key K) (val V, wait <-chan struct{}, first bool) {
 	s.l.RLock()
 	if v, ok := s.m[key]; ok {
 		s.l.RUnlock()
@@ -173,6 +175,38 @@ func (s *shard[K, V]) Get(key K) (val V, wait <-chan struct{}, first bool) {
 	wait = ch
 	first = true
 	return
+}
+
+// Update updates a value in the map. The function is given the existing value and computes the new value.
+// This counts as a 'set' in terms of anything awaiting it from GetOrWait.
+func (s *shard[K, V]) Update(key K, update func(V) V) V {
+	s.l.Lock()
+	defer s.l.Unlock()
+	v, present := s.m[key]
+	newv := update(v.Val)
+	s.m[key] = awaitableValue[V]{Val: newv}
+	if present && v.Wait != nil {
+		close(v.Wait)
+	}
+	return newv
+}
+
+type item[K comparable, V any] struct {
+	Key K
+	Val V
+}
+
+// Items returns a copy of all the items currently in the shard (not including those that are not complete yet).
+func (s *shard[K, V]) Items() []item[K, V] {
+	s.l.RLock()
+	defer s.l.RUnlock()
+	ret := make([]item[K, V], 0, len(s.m))
+	for k, v := range s.m {
+		if v.Wait == nil {
+			ret = append(ret, item[K, V]{Key: k, Val: v.Val})
+		}
+	}
+	return ret
 }
 
 // Values returns a copy of all the targets currently in the map.

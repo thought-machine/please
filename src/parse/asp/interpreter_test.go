@@ -4,6 +4,7 @@
 package asp
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -21,7 +22,7 @@ func parseFileToStatements(filename string) (*scope, []*Statement, error) {
 func parseFileToStatementsInPkg(filename string, pkg *core.Package) (*scope, []*Statement, error) {
 	state := core.NewDefaultBuildState()
 	state.Config.BuildConfig = map[string]string{"parser-engine": "python27"}
-	parser := NewParser(state)
+	parser := NewParser(state, nil)
 
 	src, err := rules.ReadAsset("builtins.build_defs")
 	if err != nil {
@@ -34,7 +35,7 @@ func parseFileToStatementsInPkg(filename string, pkg *core.Package) (*scope, []*
 	}
 	statements = parser.optimise(statements)
 	parser.interpreter.optimiseExpressions(statements)
-	s, err := parser.interpreter.interpretAll(pkg, nil, nil, 0, statements)
+	s, err := parser.interpreter.interpretAll(context.Background(), pkg, nil, nil, statements)
 	return s, statements, err
 }
 
@@ -593,7 +594,7 @@ func TestIsSemver(t *testing.T) {
 
 func TestJSON(t *testing.T) {
 	state := core.NewDefaultBuildState()
-	parser := NewParser(state)
+	parser := NewParser(state, nil)
 
 	src, err := rules.ReadAsset("builtins.build_defs")
 	if err != nil {
@@ -607,7 +608,7 @@ func TestJSON(t *testing.T) {
 	statements = parser.optimise(statements)
 	parser.interpreter.optimiseExpressions(statements)
 
-	s := parser.interpreter.scope.NewScope("BUILD", core.ParseModeNormal)
+	s := parser.interpreter.scope.NewScope("BUILD")
 
 	list := pyList{pyString("foo"), pyInt(5)}
 	dict := pyDict{"foo": pyString("bar")}
@@ -658,7 +659,7 @@ func TestSemverCheck(t *testing.T) {
 
 func TestLogConfigVariable(t *testing.T) {
 	state := core.NewDefaultBuildState()
-	parser := NewParser(state)
+	parser := NewParser(state, nil)
 
 	src, err := rules.ReadAsset("builtins.build_defs")
 	if err != nil {
@@ -677,7 +678,7 @@ func TestLogConfigVariable(t *testing.T) {
 	confBase := &pyConfigBase{dict: dict}
 	config := &pyConfig{base: confBase, overlay: pyDict{"baz": pyInt(6)}}
 
-	s := parser.interpreter.scope.NewScope("BUILD", core.ParseModeNormal)
+	s := parser.interpreter.scope.NewScope("BUILD")
 	s.config = config
 	s.Set("CONFIG", config)
 
@@ -728,5 +729,173 @@ func TestListConcatenation(t *testing.T) {
 func TestBreakLoop(t *testing.T) {
 	s, err := parseFile("src/parse/asp/test_data/interpreter/break_loop.build")
 	assert.NoError(t, err)
-	assert.EqualValues(t, 1, s.Lookup("i"))
+	assert.EqualValues(t, pyString("ok"), s.Lookup("x"))
+}
+
+func TestStrLjust(t *testing.T) {
+	s, err := parseFile("src/parse/asp/test_data/interpreter/str/ljust.build")
+	assert.NoError(t, err)
+	assert.EqualValues(t, pyString("kittens   "), s.Lookup("s1"))
+	assert.EqualValues(t, pyString("kittens+++"), s.Lookup("s2"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s3"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s4"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s5"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s6"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s7"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s8"))
+	assert.EqualValues(t, pyString("kittens£££"), s.Lookup("s9"))
+	assert.EqualValues(t, pyString("££kittens££++++"), s.Lookup("s10"))
+	// Make sure the original string wasn't modified:
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("orig"))
+
+	_, err = parseFile("src/parse/asp/test_data/interpreter/str/ljust_multiple_fillchars.build")
+	assert.Error(t, err, "fillchar must be exactly one character long")
+}
+
+func TestStrRjust(t *testing.T) {
+	s, err := parseFile("src/parse/asp/test_data/interpreter/str/rjust.build")
+	assert.NoError(t, err)
+	assert.EqualValues(t, pyString("   kittens"), s.Lookup("s1"))
+	assert.EqualValues(t, pyString("+++kittens"), s.Lookup("s2"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s3"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s4"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s5"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s6"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s7"))
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("s8"))
+	assert.EqualValues(t, pyString("£££kittens"), s.Lookup("s9"))
+	assert.EqualValues(t, pyString("++++££kittens££"), s.Lookup("s10"))
+	// Make sure the original string wasn't modified:
+	assert.EqualValues(t, pyString("kittens"), s.Lookup("orig"))
+
+	_, err = parseFile("src/parse/asp/test_data/interpreter/str/rjust_multiple_fillchars.build")
+	assert.Error(t, err, "fillchar must be exactly one character long")
+}
+
+func TestCurrentBuildStatement(t *testing.T) {
+	pkg := core.NewPackage("test/package", core.WithPackageMetadata())
+	pkg.Filename = "test/package/BUILD"
+
+	state := core.NewBuildState(core.DefaultConfiguration())
+	state.ParseMetadata = true
+
+	parser := &Parser{}
+	interpreter := newInterpreter(state, parser, nil)
+
+	rootScope := interpreter.scope.NewPackagedScope(t.Context(), pkg, 0)
+
+	// Root statement in the BUILD file (e.g. a macro call)
+	rootStmt := &Statement{Pos: 10, EndPos: 20}
+	rootScope.metadata.setCursor(rootStmt)
+
+	t.Run("FindsRootStatement", func(t *testing.T) {
+		stmt := rootScope.CurrentBuildStatement()()
+		assert.Equal(t, NewBuildStatement(rootStmt), stmt)
+	})
+}
+
+func TestActiveSubincludes(t *testing.T) {
+	labelA := core.ParseBuildLabel("//pkg:labelA", "")
+	labelB := core.ParseBuildLabel("//pkg:labelB", "")
+	stmt := &Statement{Pos: 1, EndPos: 10}
+
+	t.Run("NoSubincludes", func(t *testing.T) {
+		pkg := core.NewPackage("pkg", core.WithPackageMetadata())
+		meta := newScopeMetadata()
+
+		// Function execution
+		scopeFuncExec := &scope{
+			metadata: meta,
+		}
+		scopeFuncExec.metadata.setCursor(stmt)
+		scopeFuncExec.metadata.registerBuildStatement(pkg, stmt)
+
+		labels, _ := pkg.Metadata.FindPackageLevelRequirements()
+		assert.Empty(t, labels)
+	})
+
+	t.Run("SingleSubinclude", func(t *testing.T) {
+		pkg := core.NewPackage("pkg", core.WithPackageMetadata())
+		meta := newScopeMetadata()
+
+		// File A scope
+		scopeA := &scope{
+			subincludeLabel: &labelA,
+			locals:          make(pyDict),
+			metadata:        meta,
+		}
+		scopeA.SetAllWithOrigin(pyDict{"foo": pyString("val")}, false, &labelA)
+
+		// Function defined in File A
+		scopeFuncDef := &scope{
+			parent:   scopeA,
+			metadata: meta,
+		}
+
+		// Function execution
+		scopeFuncExec := &scope{
+			parent:   scopeFuncDef,
+			metadata: meta,
+		}
+
+		// Lookup triggers tracking of required subincludes
+		scopeFuncExec.Lookup("foo")
+
+		scopeFuncExec.metadata.setCursor(stmt)
+		scopeFuncExec.metadata.registerBuildStatement(pkg, stmt)
+
+		labels, _ := pkg.Metadata.FindPackageLevelRequirements()
+		assert.Equal(t, core.BuildLabels{labelA}, labels)
+	})
+
+	t.Run("NestedSubincludes", func(t *testing.T) {
+		pkg := core.NewPackage("pkg", core.WithPackageMetadata())
+		meta := newScopeMetadata()
+
+		// File A scope
+		scopeA := &scope{
+			subincludeLabel: &labelA,
+			locals:          make(pyDict),
+			metadata:        meta,
+		}
+		scopeA.SetAllWithOrigin(pyDict{"varA": pyString("valA")}, false, &labelA)
+
+		// File B scope (subincluded by A)
+		scopeB := &scope{
+			subincludeLabel: &labelB,
+			parent:          scopeA,
+			locals:          make(pyDict),
+			metadata:        meta,
+		}
+		scopeB.SetAllWithOrigin(pyDict{"varB": pyString("valB")}, false, &labelB)
+
+		// Function defined in File B
+		scopeFuncDef := &scope{
+			parent:   scopeB,
+			metadata: meta,
+		}
+
+		// Function execution
+		scopeFuncExec := &scope{
+			parent:   scopeFuncDef,
+			metadata: meta,
+		}
+
+		// Lookups trigger tracking of required subincludes
+		scopeFuncExec.Lookup("varA")
+		scopeFuncExec.Lookup("varB")
+
+		scopeFuncExec.metadata.setCursor(stmt)
+		scopeFuncExec.metadata.registerBuildStatement(pkg, stmt)
+
+		labels, _ := pkg.Metadata.FindPackageLevelRequirements()
+		assert.ElementsMatch(t, core.BuildLabels{labelA, labelB}, labels)
+	})
+}
+
+func newScopeMetadata() scopeMetadata {
+	return &trackingScopeMetadata{
+		symbolOrigins: map[string]core.BuildLabel{},
+		symbolStack:   []trackedSymbol{},
+	}
 }

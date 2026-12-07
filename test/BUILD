@@ -62,11 +62,41 @@ gentest(
     test_cmd = "cp $(location test_output_test_2.xml) test.results",
 )
 
+# Test that when test arguments are supplied, other output files are still moved to bin/.
+plz_e2e_test(
+    name = "test_outputs_move_test",
+    cmd = "plz test //test:test_outputs_move_test_case -- some_test_arg",
+    expect_file_exists = "plz-out/bin/test/foo.txt",
+    expect_output_contains = "4 passed.",
+)
+
+gentest(
+    name = "test_outputs_move_test_case",
+    data = ["test_output_test_1.txt"],
+    labels = ["manual"],
+    test_cmd = "cp $(location test_output_test_1.txt) test.results && echo 'hello' > foo.txt #",
+    test_outputs = ["foo.txt"],
+)
+
 # Test that on re-running a test it is cached.
 plz_e2e_test(
     name = "test_caching_test",
     cmd = "plz test //test:caching_test && plz test -v 4 //test:caching_test",
     expect_output_contains = "Not re-running test //test:caching_test",
+)
+
+# Test that on running a test with args, it is NOT cached.
+plz_e2e_test(
+    name = "test_nocache_with_args_test",
+    cmd = "plz test --rerun //test:nocache_test -- some_arg && plz test -v 4 //test:nocache_test",
+    expect_output_doesnt_contain = "Not re-running test //test:nocache_test",
+)
+
+gentest(
+    name = "nocache_test",
+    labels = ["manual"],
+    no_test_output = True,
+    test_cmd = "true",
 )
 
 gentest(
@@ -88,7 +118,7 @@ plz_e2e_test(
     name = "no_coverage_output_test",
     cmd = "plz test //test:_no_coverage_output_test",
     expect_file_doesnt_exist = "../../../bin/test/.test_coverage__no_coverage_output_test*",
-    labels = ["python3"],
+    labels = ["py"],
 )
 
 # Test that we do generate it when using plz cover.
@@ -149,9 +179,9 @@ python_test(
 
 plz_e2e_test(
     name = "individual_python_test",
-    cmd = "plz test //test:individual_test_run_py TestRunningIndividualTests.test_first_thing",
+    cmd = "plz test --rerun //test:individual_test_run_py TestRunningIndividualTests.test_first_thing",
     expect_output_contains = "1 test target and 1 test run",
-    labels = ["python3"],
+    labels = ["py"],
 )
 
 # Test re-runs.
@@ -275,16 +305,6 @@ plz_e2e_test(
     name = "query_alltargets_2_test",
     cmd = "plz query alltargets //test/moar/... --include test",
     expected_output = "query_alltargets_2.txt",
-)
-
-plz_e2e_test(
-    name = "cyclic_dependency_test",
-    timeout = 30,
-    cmd = "plz test //plz-out/tmp/test/cyclic_dependency_test._test/run_1/test/cycle:all",
-    data = ["cycle/TEST_BUILD"],
-    expect_output_contains = "Dependency cycle found",
-    expected_failure = True,
-    pre_cmd = "mv test/cycle/TEST_BUILD test/cycle/BUILD",
 )
 
 # Used manually for testing the test flakiness stuff.

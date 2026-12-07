@@ -9,11 +9,11 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/peterebden/go-deferred-regex"
+	deferredregex "github.com/peterebden/go-deferred-regex"
 
 	"github.com/thought-machine/please/src/cli"
 	"github.com/thought-machine/please/src/core"
@@ -25,9 +25,15 @@ import (
 const durationGranularity = 10 * time.Millisecond
 const testDurationGranularity = time.Millisecond
 
+type Progress interface {
+	NumDone() int
+	NumTotal() int
+	NumParsing() int
+}
+
 // MonitorState monitors the build while it's running and prints output until the results
 // channel of state has completed.
-func MonitorState(state *core.BuildState, plainOutput, detailedTests, streamTestResults, shell, shellRun bool, traceFile string) {
+func MonitorState(state *core.BuildState, progress Progress, results <-chan *core.BuildResult, plainOutput, detailedTests, streamTestResults, shell, shellRun bool, traceFile string) {
 	initPrintf(state.Config)
 
 	if len(state.Config.Please.Motd) != 0 {
@@ -41,12 +47,13 @@ func MonitorState(state *core.BuildState, plainOutput, detailedTests, streamTest
 		defer tw.Close()
 	}
 
-	displayer := setupDisplayer(state, plainOutput)
+	displayer := setupDisplayer(state, progress, plainOutput)
 	t := time.NewTicker(displayer.Frequency())
 	defer t.Stop()
-	results := state.Results()
-	bt := newBuildingTargets(state, plainOutput)
-	displayer.Update(bt.Targets())
+	bt := newBuildingTargets(state, progress, plainOutput)
+	if displayer.ShowInitialUpdate() {
+		displayer.Update(bt.Targets())
+	}
 loop:
 	for {
 		select {
@@ -72,19 +79,7 @@ loop:
 		printFailedBuildResults(bt.FailedNonTests, bt.FailedTargets, duration)
 		return
 	}
-	if state.NeedBuild {
-		// Check all the targets we wanted to build actually have been built.
-		for _, label := range state.ExpandOriginalLabels() {
-			if target := state.Graph.Target(label); target == nil {
-				log.Fatalf("Target %s doesn't exist in build graph", label)
-			} else if (state.NeedHashesOnly || state.PrepareOnly || shell) && target.State() == core.Stopped {
-				// Do nothing, we will output about this shortly.
-			} else if target.State() < core.Built && len(bt.FailedTargets) == 0 && !target.AddedPostBuild {
-				log.Fatalf("Target %s hasn't built but we have no pending tasks left.\n%s", label, unbuiltTargetsMessage(state.Graph))
-			}
-		}
-	}
-	if state.NeedBuild && len(bt.FailedNonTests) == 0 {
+	if state.NeedBuild { // N.B. We've returned above if anything failed in the build step.
 		if state.PrepareOnly || shell {
 			printTempDirs(state, duration, shell, shellRun)
 		} else if state.NeedTests { // Got to the test phase, report their results.
@@ -158,7 +153,7 @@ func printTestResults(state *core.BuildState, failedTargets map[core.BuildLabel]
 		for t := range failedTargets {
 			targets = append(targets, t)
 		}
-		sort.Sort(targets)
+		slices.SortFunc(targets, core.BuildLabel.Compare)
 		for _, failed := range targets {
 			target := state.Graph.TargetOrDie(failed)
 			if target.Test.Results.Failures() == 0 && target.Test.Results.Errors() == 0 {
@@ -199,7 +194,7 @@ func printTestResults(state *core.BuildState, failedTargets map[core.BuildLabel]
 					}
 					if failure != nil {
 						if failure.Message != "" {
-							printf("%s\n", failure.Message)
+							fmt.Fprintln(os.Stderr, failure.Message)
 						}
 						printf("%s\n", failure.Traceback)
 						if len(execution.Stdout) > 0 {
@@ -281,7 +276,7 @@ func formatTestCase(result core.TestCase, name string, detailed bool) string {
 		return formatTestName(result, name) + " (No results)"
 	}
 	var outcome core.TestExecution
-	if len(result.Executions) > 1 && result.Success() != nil {
+	if result.IsFlakyPass() {
 		return fmt.Sprintf("%s ${BOLD_MAGENTA}%s${RESET}", formatTestName(result, name), "FLAKY PASS")
 	}
 
@@ -318,7 +313,7 @@ func formatTestExecution(execution core.TestExecution, detailed bool) string {
 		return "${BOLD_CYAN}ERROR${RESET}"
 	}
 	if execution.Failure != nil {
-		return "${BOLD_RED}FAIL${RESET} " + maybeToString(execution.Duration)
+		return "${BOLD_RED}FAIL${RESET} " + formatTestDuration(execution.Duration)
 	}
 	if execution.Skip != nil {
 		if detailed {
@@ -327,13 +322,10 @@ func formatTestExecution(execution core.TestExecution, detailed bool) string {
 		// Not usually interesting to have a duration when we did no work.
 		return "${BOLD_YELLOW}SKIP${RESET}"
 	}
-	return "${BOLD_GREEN}PASS${RESET} " + maybeToString(execution.Duration)
+	return "${BOLD_GREEN}PASS${RESET} " + formatTestDuration(execution.Duration)
 }
 
-func maybeToString(duration *time.Duration) string {
-	if duration == nil {
-		return ""
-	}
+func formatTestDuration(duration time.Duration) string {
 	return fmt.Sprintf(" ${BOLD_WHITE}%s${RESET}", duration.Round(testDurationGranularity))
 }
 
@@ -367,7 +359,7 @@ func testResultMessage(results *core.TestSuite, showDuration bool) string {
 
 func printUnformattedBuildResults(state *core.BuildState) {
 	for _, label := range state.ExpandVisibleOriginalTargets() {
-		for _, result := range buildResult(state.Graph.TargetOrDie(label)) {
+		for _, result := range buildResult(state, state.Graph.TargetOrDie(label)) {
 			fmt.Printf("%s\n", result)
 		}
 	}
@@ -398,7 +390,7 @@ func printBuildResults(state *core.BuildState, duration time.Duration) {
 	for _, label := range state.ExpandVisibleOriginalTargets() {
 		target := state.Graph.TargetOrDie(label)
 		fmt.Printf("%s:\n", label)
-		for _, result := range buildResult(target) {
+		for _, result := range buildResult(state, target) {
 			fmt.Printf("  %s\n", result)
 		}
 	}
@@ -421,20 +413,29 @@ func printTempDirs(state *core.BuildState, duration time.Duration, shell, shellR
 	state = state.ForArch(state.TargetArch)
 	for _, label := range state.ExpandVisibleOriginalTargets() {
 		target := state.Graph.TargetOrDie(label)
-		cmd := target.GetCommand(state)
+		var cmd string
+		var err error
 		dir := target.TmpDir()
 		env := core.StampedBuildEnvironment(state, target, nil, filepath.Join(core.RepoRoot, target.TmpDir()), target.Stamp)
 		shouldSandbox := target.Sandbox
 		if state.NeedTests {
-			cmd = target.GetTestCommand(state)
+			if !target.IsTest() {
+				continue
+			}
+			cmd, err = core.TestCommand(state, target)
 			dir = filepath.Join(core.RepoRoot, target.TestDir(1))
 			env = core.TestEnvironment(state, target, dir, 1)
 			shouldSandbox = target.Test.Sandbox
 			if len(state.TestArgs) > 0 {
 				env["TESTS"] = strings.Join(state.TestArgs, " ")
 			}
+		} else {
+			cmd = target.GetCommand(state)
+			cmd, err = core.ReplaceSequences(state, target, cmd)
 		}
-		cmd, _ = core.ReplaceSequences(state, target, cmd)
+		if err != nil {
+			log.Errorf("Error pre-processing command: %s", err.Error())
+		}
 		env["CMD"] = cmd
 		fmt.Printf("  %s: %s\n", label, dir)
 		fmt.Printf("    Command: %s\n", cmd)
@@ -461,10 +462,10 @@ func printTempDirs(state *core.BuildState, duration time.Duration, shell, shellR
 	}
 }
 
-func buildResult(target *core.BuildTarget) []string {
+func buildResult(state *core.BuildState, target *core.BuildTarget) []string {
 	results := []string{}
 	if target != nil {
-		for _, out := range target.Outputs() {
+		for _, out := range target.Outputs(state.Graph) {
 			if core.StartedAtRepoRoot() {
 				results = append(results, filepath.Join(target.OutDir(), out))
 			} else {
@@ -627,22 +628,6 @@ func colouriseError(err error) error {
 
 // errorMessageRe is a regex to find lines that look like they're specifying a file.
 var errorMessageRe = deferredregex.DeferredRegex{Re: `^([^ ]+\.[^: /]+):([0-9]+):(?:([0-9]+):)? *(?:([a-z-_ ]+):)? (.*)$`}
-
-// unbuiltTargetsMessage returns a message for any targets that are supposed to build but haven't yet.
-func unbuiltTargetsMessage(graph *core.BuildGraph) string {
-	msg := ""
-	for _, target := range graph.AllTargets() {
-		if target.State() == core.Active {
-			msg += fmt.Sprintf("  %s", target.Label)
-		} else if target.State() == core.Pending {
-			msg += fmt.Sprintf("  %s (pending build)\n", target.Label)
-		}
-	}
-	if msg != "" {
-		return "\nThe following targets have not yet built:\n" + msg
-	}
-	return ""
-}
 
 // shortError returns the message for an error, shortening it if the error supports that.
 func shortError(err error) string {

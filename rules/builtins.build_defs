@@ -2,18 +2,65 @@
 
 
 # Do not change the order of arguments to this function without updating the iota in targets.go to match it.
-def build_rule(name:str, cmd:str|dict='', test_cmd:str|dict='', debug_cmd:str='', srcs:list|dict=None, data:list|dict=None,
-               debug_data:list|dict=None, outs:list|dict=None, deps:list=None, exported_deps:list=None, secrets:list|dict=None,
-               tools:str|list|dict=None, test_tools:str|list|dict=None, debug_tools:str|list|dict=None, labels:list=None,
-               visibility:list=CONFIG.DEFAULT_VISIBILITY, hashes:list=None, binary:bool=False, test:bool=False,
-               test_only:bool=CONFIG.DEFAULT_TESTONLY, building_description:str=None, needs_transitive_deps:bool=False,
-               output_is_complete:bool=False, sandbox:bool=CONFIG.BUILD_SANDBOX, test_sandbox:bool=CONFIG.TEST_SANDBOX,
-               no_test_output:bool=False, flaky:bool|int=0, build_timeout:int|str=0, test_timeout:int|str=0, pre_build:function=None,
-               post_build:function=None, requires:list=None, provides:dict=None, licences:list=CONFIG.DEFAULT_LICENCES,
-               test_outputs:list=None, system_srcs:list=None, stamp:bool=False, tag:str='', optional_outs:list=None, progress:bool=False,
-               size:str=None, _urls:list=None, internal_deps:list=None, pass_env:list=None, local:bool=False, output_dirs:list=[],
-               exit_on_error:bool=CONFIG.EXIT_ON_ERROR, entry_points:dict={}, env:dict={}, _file_content:str=None,
-               _subrepo:bool=False, no_test_coverage:bool=False):
+def build_rule(
+    name:str,
+    cmd:str|dict="",
+    test_cmd:str|dict="",
+    debug_cmd:str="",
+    srcs:list|dict=None,
+    data:list|dict=None,
+    debug_data:list|dict=None,
+    outs:list|dict=None,
+    deps:list=None,
+    exported_deps:list=None,
+    runtime_deps:list=None,
+    runtime_deps_from_srcs:bool=False,
+    runtime_deps_from_deps:bool=False,
+    secrets:list|dict=None,
+    tools:str|list|dict=None,
+    test_tools:str|list|dict=None,
+    debug_tools:str|list|dict=None,
+    labels:list=None,
+    visibility:list=CONFIG.DEFAULT_VISIBILITY,
+    hashes:list=None,
+    binary:bool=False,
+    test:bool=False,
+    test_only:bool=CONFIG.DEFAULT_TESTONLY,
+    building_description:str=None,
+    needs_transitive_deps:bool=False,
+    output_is_complete:bool=False,
+    sandbox:bool=CONFIG.BUILD_SANDBOX,
+    test_sandbox:bool=CONFIG.TEST_SANDBOX,
+    no_test_output:bool=False,
+    flaky:bool|int=0,
+    build_timeout:int|str=0,
+    test_timeout:int|str=0,
+    pre_build:function=None,
+    post_build:function=None,
+    requires:list=None,
+    provides:dict=None,
+    licences:list=CONFIG.DEFAULT_LICENCES,
+    test_outputs:list=None,
+    system_srcs:list=None,
+    stamp:bool=False,
+    tag:str="",
+    optional_outs:list=None,
+    progress:bool=False,
+    size:str=None,
+    _urls:list=None,
+    internal_deps:list=None,
+    pass_env:list=None,
+    local:bool=False,
+    output_dirs:list=[],
+    exit_on_error:bool=CONFIG.EXIT_ON_ERROR,
+    entry_points:dict={},
+    env:dict={},
+    _file_content:str=None,
+    _subrepo:bool=False,
+    no_test_coverage:bool=False,
+    src_list_files:bool=False,
+    test_cmd_args_placeholder:str=None,
+):
     pass
 
 def chr(i:int) -> str:
@@ -43,6 +90,10 @@ def endswith(self:str, s:str) -> bool:
     pass
 def format(self:str) -> str:
     pass
+def ljust(self:str, width:int, fillchar:str=' ') -> str:
+    pass
+def rjust(self:str, width:int, fillchar:str=' ') -> str:
+    pass
 def lstrip(self:str, cutset:str=' \n') -> str:
     pass
 def rstrip(self:str, cutset:str=' \n') -> str:
@@ -62,6 +113,8 @@ def count(self:str, needle:str) -> int:
 def upper(self:str) -> str:
     pass
 def lower(self:str) -> str:
+    pass
+def matches(self:str, pattern: str) -> bool:
     pass
 
 def fail(msg:str):
@@ -185,13 +238,15 @@ def tag(name:str, tag:str):
     pass
 
 def git_branch(short:bool=True) -> str:
-    fail('Disabled in config')
+    fail("git_branch is disabled by configuration; enable it by setting Parse.GitFunctions to true")
 def git_commit() -> str:
-    fail('Disabled in config')
+    fail("git_commit is disabled by configuration; enable it by setting Parse.GitFunctions to true")
 def git_show(fmt:str) -> str:
-    fail('Disabled in config')
+    fail("git_show is disabled by configuration; enable it by setting Parse.GitFunctions to true")
 def git_state(clean_label:str="clean", dirty_label:str="dirty") -> str:
-    fail('Disabled in config')
+    fail("git_state is disabled by configuration; enable it by setting Parse.GitFunctions to true")
+def git_tags() -> list:
+    fail("git_tags is disabled by configuration; enable it by setting Parse.GitFunctions to true")
 
 def debug(args):
     pass
@@ -243,16 +298,18 @@ def dirname(p:str) -> str:
 
 
 # Post-build callback functions.
-def get_labels(name:str, prefix:str, all:bool=False, transitive=True) -> list:
+def get_labels(name:str, prefix:str, all:bool=False, transitive:bool=None, maxdepth:int=-1) -> list:
     pass
 def has_label(name:str, prefix:str, all:bool=False) -> bool:
     return len(get_labels(name, prefix, all)) > 0
 def add_label(name:str, label:str):
     pass
-def add_dep(target:str, dep:str, exported:bool=False):
+def add_dep(target:str, dep:str, exported:bool=False, runtime:bool=False):
     pass
 def add_exported_dep(target:str, dep:str):
-    add_dep(target, dep, True)
+    add_dep(target, dep, exported=True)
+def add_runtime_dep(target:str, dep:str):
+    add_dep(target, dep, runtime=True)
 def add_data(target:str, datum:str|list|dict):
     pass
 def add_out(target:str, name:str, out:str=''):
@@ -285,7 +342,7 @@ def licenses(licences):
 
 def json(value, pretty=False) -> str:
     """Returns a JSON-formatted representation of a plz value.
-    
+
     If pretty is true, the JSON will be pretty-printed with 2 spaces of indentation per level.
     """
     pass

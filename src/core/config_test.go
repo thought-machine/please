@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -98,6 +99,18 @@ func TestConfigOverrideBool(t *testing.T) {
 	err := config.ApplyOverrides(map[string]string{"cache.dircompress": "yes"})
 	assert.NoError(t, err)
 	assert.True(t, config.Cache.DirCompress)
+}
+
+func TestConfigOverrideTextUnmarshaler(t *testing.T) {
+	config := DefaultConfiguration()
+	err := config.ApplyOverrides(map[string]string{
+		"cache.dircachelowwatermark": "1G",
+		"cache.dircacheminfreespace": "20%",
+	})
+	assert.NoError(t, err)
+	assert.EqualValues(t, 1000*1000*1000, config.Cache.DirCacheLowWaterMark)
+	assert.EqualValues(t, 20, config.Cache.DirCacheMinFreeSpace.Of(100))
+	assert.Error(t, config.ApplyOverrides(map[string]string{"cache.dircacheminfreespace": "lots"}))
 }
 
 func TestConfigOverrideSlice(t *testing.T) {
@@ -197,7 +210,9 @@ func TestReadDurations(t *testing.T) {
 func TestReadByteSizes(t *testing.T) {
 	config, err := ReadConfigFiles(fs.HostFS, []string{"src/core/test_data/bytesize_good.plzconfig"}, nil)
 	assert.NoError(t, err)
-	assert.EqualValues(t, 500*1000*1000, config.Cache.DirCacheHighWaterMark)
+	assert.EqualValues(t, 500*1000*1000, config.Cache.DirCacheHighWaterMark.Of(0))
+	assert.True(t, config.Cache.DirCacheMinFreeSpace.IsPercent)
+	assert.EqualValues(t, 500, config.Cache.DirCacheMinFreeSpace.Of(10000))
 	_, err = ReadConfigFiles(fs.HostFS, []string{"src/core/test_data/bytesize_bad.plzconfig"}, nil)
 	assert.Error(t, err)
 }
@@ -440,4 +455,23 @@ func TestPluginConfig(t *testing.T) {
 	config, err := ReadConfigFiles(fs.HostFS, []string{"src/core/test_data/plugin.plzconfig"}, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"fooc"}, config.Plugin["foo"].ExtraValues["fooctool"])
+}
+
+func TestTLSConfig(t *testing.T) {
+	config := DefaultConfiguration()
+	tlsConfig, err := config.TLSConfig()
+	assert.NoError(t, err)
+	assert.Nil(t, tlsConfig)
+
+	config.Build.AdditionalCACerts = []string{"/does/not/exist.pem"}
+	_, err = config.TLSConfig()
+	assert.Error(t, err)
+
+	// t.TempDir() is relative when run on CI (TMPDIR is .), and relative paths are resolved against RepoRoot.
+	notPEM, err := filepath.Abs(filepath.Join(t.TempDir(), "not.pem"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(notPEM, []byte("wibble"), 0644))
+	config.Build.AdditionalCACerts = []string{notPEM}
+	_, err = config.TLSConfig()
+	assert.ErrorContains(t, err, "no valid PEM-encoded certificates")
 }

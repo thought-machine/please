@@ -1,0 +1,20 @@
+subinclude("///go//build_defs:go")
+
+package(default_visibility = ["PUBLIC"])
+
+go_toolchain(
+    name = "toolchain",
+    install_std = False,
+    version = "1.26.5",
+)
+
+go_stdlib(
+    name = "std",
+)
+
+go_repo(
+    name = "cmp",
+    install = ["..."],
+    module = "github.com/google/go-cmp",
+    version = "v0.5.6",
+)

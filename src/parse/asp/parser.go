@@ -5,9 +5,11 @@ package asp
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"iter"
 	"os"
 	"strings"
 
@@ -17,11 +19,11 @@ import (
 
 var log = logging.Log
 
-// A semaphore implements the standard synchronisation mechanism based on a buffered channel.
-type semaphore chan struct{}
-
-func (s semaphore) Acquire() { s <- struct{}{} }
-func (s semaphore) Release() { <-s }
+// Callbacks is the interface we require from something that we can call back to for builds / parsing a subrepo.
+type Callbacks interface {
+	EnsureSubrepo(ctx context.Context, subrepo string, defining, dependent core.BuildLabel) error
+	BuildAndDownload(ctx context.Context, target, dependent core.BuildLabel) (*core.BuildTarget, error)
+}
 
 // A Parser implements parsing of BUILD files.
 type Parser struct {
@@ -30,23 +32,28 @@ type Parser struct {
 	builtins map[string][]byte
 
 	// Parallelism limiter to ensure we don't try to run too many parses simultaneously
-	limiter semaphore
+	limiter *limiter
 }
 
 // NewParser creates a new parser instance. One is normally sufficient for a process lifetime.
-func NewParser(state *core.BuildState) *Parser {
-	p := newParser()
-	p.interpreter = newInterpreter(state, p)
+func NewParser(state *core.BuildState, callbacks Callbacks) *Parser {
+	p := NewParserOnly()
+	p.interpreter = newInterpreter(state, p, callbacks)
 	p.limiter = p.interpreter.limiter
 	return p
 }
 
-// newParser creates just the parser with no interpreter.
-func newParser() *Parser {
+// NewParserOnly creates just the parser with no interpreter.
+func NewParserOnly() *Parser {
 	return &Parser{
 		builtins: map[string][]byte{},
-		limiter:  make(semaphore, 10),
+		limiter:  newLimiter(10),
 	}
+}
+
+// SetCallbacks sets the callback functions on an existing parser instance.
+func (p *Parser) SetCallbacks(callbacks Callbacks) {
+	p.interpreter.callbacks = callbacks
 }
 
 // LoadBuiltins instructs the parser to load rules from this file as built-ins.
@@ -73,15 +80,15 @@ func (p *Parser) MustLoadBuiltins(filename string, contents []byte) {
 // ParseFile parses the contents of a single file in the BUILD language.
 // It returns true if the call was deferred at some point awaiting  target to build,
 // along with any error encountered.
-func (p *Parser) ParseFile(pkg *core.Package, label, dependent *core.BuildLabel, mode core.ParseMode, fs iofs.FS, filename string) error {
-	p.limiter.Acquire()
+func (p *Parser) ParseFile(ctx context.Context, pkg *core.Package, label, dependent *core.BuildLabel, fs iofs.FS, filename string) error {
+	ctx = p.limiter.Start(ctx)
 	defer p.limiter.Release()
 
 	statements, err := p.parse(fs, filename)
 	if err != nil {
 		return err
 	}
-	_, err = p.interpreter.interpretAll(pkg, label, dependent, mode, statements)
+	_, err = p.interpreter.interpretAll(ctx, pkg, label, dependent, statements)
 	if err != nil {
 		f, _ := p.open(fs, filename)
 		p.annotate(err, f)
@@ -89,13 +96,15 @@ func (p *Parser) ParseFile(pkg *core.Package, label, dependent *core.BuildLabel,
 	return err
 }
 
-// RegisterPreload pre-registers a preload, forcing us to build any transitive preloads before we move on
-func (p *Parser) RegisterPreload(label core.BuildLabel) error {
-	p.limiter.Acquire()
+// PreloadSubinclude pre-registers a preload, forcing us to build any transitive preloads before we move on
+func (p *Parser) PreloadSubinclude(ctx context.Context, label core.BuildLabel) error {
+	ctx = p.limiter.Start(ctx)
 	defer p.limiter.Release()
 
 	// This is a throw away scope. We're just doing this to avoid race conditions setting this on the main scope.
-	s := p.interpreter.scope.newScope(nil, p.interpreter.scope.mode, "", 0)
+	// It takes the caller's context, not the interpreter's; this is the chain that is resolving the preloads,
+	// and anything it goes on to parse must know that.
+	s := p.interpreter.scope.newScope(ctx, nil, "", 0)
 	s.config = p.interpreter.scope.config.Copy()
 	s.Set("CONFIG", s.config)
 	return p.interpreter.preloadSubinclude(s, label)
@@ -104,15 +113,15 @@ func (p *Parser) RegisterPreload(label core.BuildLabel) error {
 // ParseReader parses the contents of the given ReadSeeker as a BUILD file.
 // The first return value is true if parsing succeeds - if the error is still non-nil
 // that indicates that interpretation failed.
-func (p *Parser) ParseReader(pkg *core.Package, r io.ReadSeeker, forLabel, dependent *core.BuildLabel, mode core.ParseMode) (bool, error) {
-	p.limiter.Acquire()
+func (p *Parser) ParseReader(ctx context.Context, pkg *core.Package, r io.ReadSeeker, forLabel, dependent *core.BuildLabel) (bool, error) {
+	ctx = p.limiter.Start(ctx)
 	defer p.limiter.Release()
 
 	stmts, err := p.parseAndHandleErrors(r)
 	if err != nil {
 		return false, err
 	}
-	_, err = p.interpreter.interpretAll(pkg, forLabel, dependent, mode, stmts)
+	_, err = p.interpreter.interpretAll(ctx, pkg, forLabel, dependent, stmts)
 	return true, err
 }
 
@@ -252,6 +261,28 @@ func (p *Parser) optimiseBuiltinCalls(stmts []*Statement) {
 						Constant: pyFrozenDict{},
 					}
 				}
+			}
+		}
+	}
+}
+
+// AllFunctionsByFile returns all function definitions grouped by filename.
+// This includes functions from builtins, plugins, and subincludes.
+// It iterates over the ASTs stored by the interpreter.
+func (p *Parser) AllFunctionsByFile() iter.Seq2[string, []*Statement] {
+	return func(yield func(string, []*Statement) bool) {
+		if p.interpreter == nil || p.interpreter.asts == nil {
+			return
+		}
+		for filename, stmts := range p.interpreter.asts.Items() {
+			var defStmts []*Statement
+			for _, stmt := range stmts {
+				if stmt.FuncDef != nil {
+					defStmts = append(defStmts, stmt)
+				}
+			}
+			if !yield(filename, defStmts) {
+				return
 			}
 		}
 	}

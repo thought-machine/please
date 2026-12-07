@@ -416,19 +416,16 @@
       >
     </li>
     <li>
-      <span
-        ><code class="code">plz build //src/core:all</code> builds every target
-        in.</span
-      >
+      <span>
+        <code class="code">plz build //src/core:all</code> builds every target in
+        <code class="code">src/core/BUILD</code>.
+      </span>
     </li>
     <li>
-      <span><code class="code">src/core/BUILD</code>.</span>
-    </li>
-    <li>
-      <span
-        ><code class="code">plz build //src/...</code> builds every target in
-        <code class="code">src</code> and all subdirectories.</span
-      >
+      <span>
+        <code class="code">plz build //src/...</code> builds every target in
+        <code class="code">src</code> and all subdirectories.
+      </span>
     </li>
   </ul>
 </section>
@@ -723,76 +720,82 @@
 
   <ul class="bulleted-list">
     <li>
-      <span
-        ><code class="code">alltargets</code>: Lists all targets in the
-        graph.</span
-      >
+      <span>
+        <code class="code">alltargets</code>: Lists all targets in the
+        graph.
+      </span>
     </li>
     <li>
-      <span><code class="code">filter</code>: Filter targets based on <code class="code">--include</code> and <code class="code">--exclude</code>.
+      <span>
+        <code class="code">filter</code>: Filter targets based on <code class="code">--include</code> and <code class="code">--exclude</code>.
         This is commonly used with other commands. For example, to run e2e tests separately from other tests:
         <code class="code">plz query changes --since master > plz-out/changes</code>, then
         <code class="code">cat plz-out/changes | plz query filter --include e2e - | plz test -</code>.
       </span>
     </li>
     <li>
-      <span
-        ><code class="code">changes</code>: Queries changed targets versus a
-        revision or from a set of files.</span
-      >
+      <span>
+        <code class="code">changes</code>: Queries changed targets versus a
+        revision or from a set of files.
+      </span>
     </li>
     <li>
-      <span
-        ><code class="code">completions</code>: Prints possible completions for
-        a string.</span
-      >
+      <span>
+        <code class="code">completions</code>: Prints possible completions for a string.
+      </span>
     </li>
     <li>
-      <span
-        ><code class="code">deps</code>: Queries the dependencies of a
-        target.</span
-      >
+      <span><code class="code">config</code>: Prints the please configuration settings.</span>
     </li>
     <li>
-      <span
-        ><code class="code">graph</code>: Prints a JSON representation of the
-        build graph.</span
-      >
+      <span>
+        <code class="code">deps</code>: Queries the dependencies of a target.
+      </span>
     </li>
     <li>
-      <span
-        ><code class="code">input</code>: Prints all transitive inputs of a
-        target.</span
-      >
+      <span>
+        <code class="code">graph</code>: Prints a JSON representation of the build graph.
+      </span>
     </li>
     <li>
-      <span
-        ><code class="code">output</code>: Prints all outputs of a target.</span
-      >
+      <span>
+        <code class="code">input</code>: Prints all transitive inputs of a target.
+      </span>
     </li>
     <li>
-      <span
-        ><code class="code">print</code>: Prints a representation of a single
-        target.</span
-      >
+      <span>
+        <code class="code">output</code>: Prints all outputs of a target.
+      </span>
     </li>
     <li>
-      <span
-        ><code class="code">reverseDeps</code>: Queries all the reverse
-        dependencies of a target.</span
-      >
+      <span>
+        <code class="code">print</code>: Prints a representation of a single target.
+      </span>
     </li>
     <li>
-      <span
-        ><code class="code">somepath</code>: Queries for a path between two
-        targets.</span
-      >
+      <span>
+        <code class="code">reverseDeps</code>: Queries all the reverse dependencies of a target.
+      </span>
     </li>
     <li>
-      <span
-        ><code class="code">rules</code>: Prints out a machine-parseable
-        description of all currently known build rules.</span
-      >
+      <span>
+        <code class="code">runtimedeps</code>: Queries all the run-time dependencies of a target.
+      </span>
+    </li>
+    <li>
+      <span>
+        <code class="code">reporoot</code>: Output the root of the current Please repo
+      </span>
+    </li>
+    <li>
+      <span>
+        <code class="code">somepath</code>: Queries for a path between two targets.
+      </span>
+    </li>
+    <li>
+      <span>
+        <code class="code">rules</code>: Prints out a machine-parseable description of all currently known build rules.
+      </span>
     </li>
     <li>
       <span>
@@ -802,6 +805,11 @@
     <li>
       <span>
         <code class="code">whatoutputs</code>: Prints out target(s) responsible for outputting provided file(s)
+      </span>
+    </li>
+    <li>
+      <span>
+        <code class="code">metadata</code>: Prints out a structured, tree-like visualization of parsed build statement metadata (required subincludes, files, and generated targets) of a package.
       </span>
     </li>
   </ul>
@@ -948,7 +956,7 @@
   </p>
 
   <p>
-    Please can also update a gitignore file, ignoring all the gnerated files automatically:
+    Please can also update a gitignore file, ignoring all the generated files automatically:
     <code class="code">plz generate --update_gitignore .gitignore</code>
   </p>
 
@@ -1035,15 +1043,6 @@
         </h3>
         <p>Disables trimming unnecessary targets from exported packages. Normally targets in exported packages that
           aren't dependencies of the originally exported targets are removed.</p>
-        <p>
-          This trimming syntax based, so doesn't always work depending on how the build definition is authored. Passing
-          this flag will disable this feature, avoiding cases where these rules will be erroneously trimmed.
-        </p>
-        <p>
-          To make sure a rule works without this flag, the rule must follow the naming convention, whereby children of
-          <code class="code">:name</code> follow the format <code class="code">:_name#{some-tag}</code>. This is the
-          format <code class="code">tag(name, tag)</code> would produce.
-        </p>
       </div>
     </li>
   </ul>

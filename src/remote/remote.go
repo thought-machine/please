@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/balancer"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/client"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
@@ -44,8 +45,14 @@ import (
 
 var log = logging.Log
 
-// The API version we support.
-var apiVersion = semver.SemVer{Major: 2}
+// The range of API versions we support (inclusive).
+// 2.1 is the minimum since we use Command.output_paths. Nothing after that up to 2.12 imposes
+// any new requirements on us as a client, since we only use SHA-1 / SHA-256 and don't opt into
+// any of the newer optional features.
+var (
+	lowAPIVersion  = semver.SemVer{Major: 2, Minor: 1}
+	highAPIVersion = semver.SemVer{Major: 2, Minor: 12}
+)
 
 var remoteCacheReadDuration = metrics.NewHistogramVec(
 	"remote",
@@ -87,7 +94,7 @@ type Client struct {
 	// This map is of effective type `map[*core.BuildTarget]*pendingDownload`
 	downloads sync.Map
 
-	// Used to store directories output from actions.
+	// Directory protos we've read from the CAS, keyed by their hash. They're immutable so are safe to cache.
 	//
 	// This map is of effective type `map[string]*pb.Directory`
 	directories sync.Map
@@ -107,6 +114,9 @@ type Client struct {
 
 	// Remote build ID
 	buildID string
+
+	// Whether the action cache reported updatability
+	actionCacheUpdatable bool
 
 	// Stats used to report RPC data rates
 	stats *statsHandler
@@ -207,13 +217,11 @@ func (c *Client) initExec() error {
 	if err != nil {
 		return err
 	}
-	client, err := client.NewClient(context.Background(), c.instance, client.DialParams{
-		Service:            c.state.Config.Remote.URL,
-		CASService:         c.state.Config.Remote.CASURL,
-		NoSecurity:         !c.state.Config.Remote.Secure,
-		TransportCredsOnly: c.state.Config.Remote.Secure,
-		DialOpts:           dialOpts,
-	}, client.UseBatchOps(true), &client.TreeSymlinkOpts{Preserved: true}, client.RetryTransient(), client.RPCTimeouts(map[string]time.Duration{
+	execConn, casConn, err := c.dialConnections(dialOpts)
+	if err != nil {
+		return err
+	}
+	client, err := client.NewClientFromConnection(context.Background(), c.instance, execConn, casConn, client.UseBatchOps(true), &client.TreeSymlinkOpts{Preserved: true}, client.RetryTransient(), client.RPCTimeouts(map[string]time.Duration{
 		"default":          time.Duration(c.state.Config.Remote.Timeout),
 		"GetCapabilities":  5 * time.Second,
 		"BatchUpdateBlobs": time.Minute,
@@ -240,8 +248,15 @@ func (c *Client) initExec() error {
 	if err != nil {
 		return err
 	}
-	if lessThan(&apiVersion, resp.LowApiVersion) || lessThan(resp.HighApiVersion, &apiVersion) {
-		return fmt.Errorf("Unsupported API version; we require %s but server only supports %s - %s", printVer(&apiVersion), printVer(resp.LowApiVersion), printVer(resp.HighApiVersion))
+	if version, deprecated, err := negotiateAPIVersion(resp); err != nil {
+		if !c.state.Config.Remote.SuppressVersionCheck {
+			return err
+		}
+		log.Warning("%s", err)
+	} else if deprecated {
+		log.Warning("Using API version %s, which is deprecated by the server. It recommends %s - %s, but we only support %s - %s", printVer(version), printVer(resp.LowApiVersion), printVer(resp.HighApiVersion), printVer(&lowAPIVersion), printVer(&highAPIVersion))
+	} else {
+		log.Debug("Using API version %s", printVer(version))
 	}
 	caps := resp.CacheCapabilities
 	if caps == nil {
@@ -257,6 +272,8 @@ func (c *Client) initExec() error {
 		// bit to allow a bit of serialisation overhead etc.
 		c.maxBlobBatchSize = 4000000
 	}
+	c.actionCacheUpdatable = resp.CacheCapabilities != nil && resp.CacheCapabilities.ActionCacheUpdateCapabilities != nil && resp.CacheCapabilities.ActionCacheUpdateCapabilities.UpdateEnabled
+	log.Debug("Action cache update enabled: %v", c.actionCacheUpdatable)
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("Failed to determine user home dir: %s", err)
@@ -275,9 +292,55 @@ func (c *Client) initExec() error {
 	c.platform = convertPlatform(c.state.Config.Remote.Platform)
 	log.Debug("Remote execution client initialised")
 	if c.state.Config.Remote.AssetURL == "" {
-		c.fetchClient = fpb.NewFetchClient(client.Connection)
+		c.fetchClient = fpb.NewFetchClient(client.Connection())
 	}
 	return nil
+}
+
+// dialConnections opens the connections to the execution and CAS servers.
+// The two have quite different traffic so we size them separately; execution is a relatively
+// small number of long-lived but mostly idle streams, whereas CAS has many short-lived
+// RPCs which can benefit from multiple connections.
+func (c *Client) dialConnections(dialOpts []grpc.DialOption) (execConn, casConn client.GrpcClientConn, err error) {
+	ctx := context.Background()
+	opts, _, err := client.OptsFromParams(ctx, client.DialParams{
+		NoSecurity:         !c.state.Config.Remote.Secure,
+		TransportCredsOnly: c.state.Config.Remote.Secure,
+		DialOpts:           dialOpts,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to prepare gRPC dial options: %w", err)
+	}
+	dial := func(url string, n int) (client.GrpcClientConn, error) {
+		pool, err := balancer.NewRRConnPool(ctx, n, func(ctx context.Context) (*grpc.ClientConn, error) {
+			return grpc.NewClient(url, opts...)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to %s: %w", url, err)
+		}
+		return pool, nil
+	}
+	// gRPC won't open more than one HTTP/2 connection per ClientConn, so if the server (or some
+	// proxy in front of it) limits concurrent streams per connection, further Execute calls block
+	// until one finishes. Common limits are 100-128; 64 per connection gives some headroom since
+	// round-robin doesn't balance long-lived streams perfectly.
+	numExecConns := max((c.state.Config.NumRemoteExecutors()+63)/64, 1)
+	numCASConns := max(c.state.Config.Remote.CASConnections, 1)
+	url := c.state.Config.Remote.URL
+	casURL := c.state.Config.Remote.CASURL
+	if casURL == "" || casURL == url {
+		// Both kinds of traffic share these connections, so we need the capacity of both.
+		conn, err := dial(url, numExecConns+numCASConns)
+		return conn, conn, err
+	}
+	if execConn, err = dial(url, numExecConns); err != nil {
+		return nil, nil, err
+	}
+	if casConn, err = dial(casURL, numCASConns); err != nil {
+		execConn.Close()
+		return nil, nil, err
+	}
+	return execConn, casConn, nil
 }
 
 // initFetch initialises the remote fetch server.
@@ -291,7 +354,7 @@ func (c *Client) initFetch() error {
 	} else {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
-	conn, err := grpc.Dial(c.state.Config.Remote.AssetURL, append(dialOpts, grpc.WithUnaryInterceptor(grpc_retry.UnaryClientInterceptor()))...)
+	conn, err := grpc.NewClient(c.state.Config.Remote.AssetURL, append(dialOpts, grpc.WithUnaryInterceptor(grpc_retry.UnaryClientInterceptor()))...)
 	if err != nil {
 		return fmt.Errorf("Failed to connect to the remote fetch server: %s", err)
 	}
@@ -334,6 +397,8 @@ func (c *Client) SubrepoFS(target *core.BuildTarget, root string) iofs.FS {
 func (c *Client) Build(target *core.BuildTarget) (*core.BuildMetadata, error) {
 	if err := c.CheckInitialised(); err != nil {
 		return nil, err
+	} else if target.IsFilegroup {
+		return c.buildFilegroup(target)
 	}
 	metadata, ar, _, err := c.build(target)
 	if err != nil {
@@ -345,35 +410,7 @@ func (c *Client) Build(target *core.BuildTarget) (*core.BuildMetadata, error) {
 	}
 
 	c.setOutputsFromMetadata(target, metadata)
-
-	if c.state.ShouldDownload(target) {
-		c.state.LogBuildResult(target, core.TargetBuilding, "Downloading")
-		if err := c.Download(target); err != nil {
-			return metadata, err
-		}
-		// TODO(peterebden): Should this not just be part of Download()?
-		if err := c.downloadData(target); err != nil {
-			return metadata, err
-		}
-	}
 	return metadata, nil
-}
-
-// downloadData downloads all the runtime data for a target, recursively.
-func (c *Client) downloadData(target *core.BuildTarget) error {
-	var g errgroup.Group
-	for _, datum := range target.AllData() {
-		if l, ok := datum.Label(); ok {
-			t := c.state.Graph.TargetOrDie(l)
-			g.Go(func() error {
-				if err := c.Download(t); err != nil {
-					return err
-				}
-				return c.downloadData(t)
-			})
-		}
-	}
-	return g.Wait()
 }
 
 // Run runs a target on the remote executors.
@@ -417,11 +454,13 @@ func (c *Client) build(target *core.BuildTarget) (*core.BuildMetadata, *pb.Actio
 			// Store results under unstamped digest too.
 			c.locallyCacheResults(target, unstampedDigest, metadata)
 		}
-		c.client.UpdateActionResult(context.Background(), &pb.UpdateActionResultRequest{
-			InstanceName: c.instance,
-			ActionDigest: unstampedDigest,
-			ActionResult: ar,
-		})
+		if c.actionCacheUpdatable {
+			c.client.UpdateActionResult(context.Background(), &pb.UpdateActionResultRequest{
+				InstanceName: c.instance,
+				ActionDigest: unstampedDigest,
+				ActionResult: ar,
+			})
+		}
 		c.unstampedBuildActionDigests.Put(target.Label, unstampedDigest)
 	} else {
 		c.unstampedBuildActionDigests.Put(target.Label, stampedDigest)
@@ -435,33 +474,44 @@ func (c *Client) Download(target *core.BuildTarget) error {
 		return nil // No download needed since this target was built locally
 	}
 	return c.download(target, func() error {
-		buildAction := c.unstampedBuildActionDigests.Get(target.Label)
-		file := core.AcquireExclusiveFileLock(target.BuildLockFile())
-		defer core.ReleaseFileLock(file)
-
-		// This is a bit of a grungy hack to avoid clobbering outputs.
-		// See https://github.com/thought-machine/please/issues/2886
 		if target.IsFilegroup {
-			for _, t := range target.AllSources() {
-				if l, ok := t.Label(); ok {
-					if l.PackageName == target.Label.PackageName && l.Subrepo == target.Label.Subrepo {
-						t := c.state.Graph.TargetOrDie(l)
-						file := core.AcquireExclusiveFileLock(t.BuildLockFile())
-						defer core.ReleaseFileLock(file)
-					}
-				}
-			}
+			return c.downloadFilegroup(target)
 		}
+		buildAction := c.unstampedBuildActionDigests.Get(target.Label)
+		file, err := core.AcquireExclusiveFileLock(target.BuildLockFile())
+		if err != nil {
+			return err
+		}
+		defer core.ReleaseFileLock(file)
 
 		if c.outputsExist(target, buildAction) {
 			log.Debug("Not downloading outputs for %s, they're already up-to-date", target)
 			return nil
 		}
-		_, ar := c.retrieveResults(target, nil, buildAction, false, false, 0)
-		if ar == nil {
+		if target.IsTextFile {
+			// We know the contents locally so there's no need to download anything.
+			return c.writeTextFile(target, buildAction)
+		}
+		// Show the target as active while it downloads; otherwise nothing appears to be happening during a long
+		// download (which also looks like a stall to cycle detection). Failures aren't logged here since all
+		// callers report them already.
+		c.state.LogBuildResult(target, core.TargetBuilding, "Downloading...")
+		var ar *pb.ActionResult
+		if target.IsRemoteFile {
+			// These aren't stored in the action cache, but we know what the output is from building it.
+			a, err := c.remoteFileActionResult(target)
+			if err != nil {
+				return err
+			}
+			ar = a
+		} else if _, ar = c.retrieveResults(target, nil, buildAction, false, false, 0); ar == nil {
 			return fmt.Errorf("Failed to retrieve action result for %s", target)
 		}
-		return c.reallyDownload(target, buildAction, ar)
+		if err := c.reallyDownload(target, buildAction, ar); err != nil {
+			return err
+		}
+		c.state.LogBuildResult(target, core.TargetBuilt, "Downloaded")
+		return nil
 	})
 }
 
@@ -477,7 +527,7 @@ func (c *Client) download(target *core.BuildTarget, f func() error) error {
 func (c *Client) reallyDownload(target *core.BuildTarget, digest *pb.Digest, ar *pb.ActionResult) error {
 	log.Debug("Downloading outputs for %s", target)
 
-	if err := removeOutputs(target); err != nil {
+	if err := c.removeOutputs(target); err != nil {
 		return err
 	}
 	if err := c.downloadActionOutputs(context.Background(), ar, target); err != nil {
@@ -496,9 +546,10 @@ func (c *Client) downloadActionOutputs(ctx context.Context, ar *pb.ActionResult,
 	for _, d := range ar.OutputDirectories {
 		d.Path = target.GetRealOutput(d.Path)
 	}
-	for _, s := range ar.OutputSymlinks {
+	for _, s := range outputSymlinks(ar) {
 		s.Path = target.GetRealOutput(s.Path)
 	}
+	ar = sdkActionResult(ar)
 	// We can download straight into the out dir if there are no outdirs to worry about
 	if len(target.OutputDirectories) == 0 {
 		_, err := c.client.DownloadActionOutputs(ctx, ar, target.OutDir(), c.fileMetadataCache)
@@ -596,7 +647,7 @@ func (c *Client) Test(target *core.BuildTarget, run int) (metadata *core.BuildMe
 	metadata, ar, err := c.execute(target, command, digest, true, false, run)
 
 	if ar != nil {
-		_, dlErr := c.client.DownloadActionOutputs(context.Background(), ar, target.TestDir(run), c.fileMetadataCache)
+		_, dlErr := c.client.DownloadActionOutputs(context.Background(), sdkActionResult(ar), target.TestDir(run), c.fileMetadataCache)
 		if dlErr != nil {
 			log.Warningf("%v: failed to download test outputs: %v", target.Label, dlErr)
 		}
@@ -653,6 +704,16 @@ func (c *Client) maybeRetrieveResults(target *core.BuildTarget, command *pb.Comm
 // execute submits an action to the remote executor and monitors its progress.
 // The returned ActionResult may be nil on failure.
 func (c *Client) execute(target *core.BuildTarget, command *pb.Command, digest *pb.Digest, isTest, needStdout bool, run int) (*core.BuildMetadata, *pb.ActionResult, error) {
+	// Text files are constructed entirely locally; there's no point checking the action cache since
+	// it's no more expensive to recreate the result than to look it up.
+	if target.IsTextFile {
+		return c.buildTextFile(target, command)
+	}
+	// Remote files are fetched via the remote asset API, which does its own caching, so we don't use the
+	// action cache for them (and there are no inputs to upload).
+	if target.IsRemoteFile {
+		return c.fetchRemoteFile(target, digest)
+	}
 	if !isTest || (!c.state.ForceRerun && c.state.NumTestRuns == 1) {
 		if metadata, ar := c.maybeRetrieveResults(target, command, digest, isTest, needStdout, run); metadata != nil {
 			return metadata, ar, nil
@@ -663,16 +724,6 @@ func (c *Client) execute(target *core.BuildTarget, command *pb.Command, digest *
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed to upload build action: %s", err)
 	}
-	// Remote actions & filegroups get special treatment at this point.
-	if target.IsFilegroup {
-		// Filegroups get special-cased since they are just a movement of files.
-		return c.buildFilegroup(target, command, digest)
-	} else if target.IsRemoteFile {
-		return c.fetchRemoteFile(target, digest)
-	} else if target.IsTextFile {
-		return c.buildTextFile(c.state, target, command, digest)
-	}
-
 	// We should skip the cache lookup (and override any existing action result) if we --rebuild, or --rerun and this is
 	// one fo the targets we're testing or building.
 	skipCacheLookup := (isTest && (c.state.ForceRerun || c.state.NumTestRuns != 1)) || (!isTest && c.state.ForceRebuild)
@@ -848,6 +899,12 @@ func logResponseTimings(target *core.BuildTarget, ar *pb.ActionResult) {
 
 // PrintHashes prints the action hashes for a target.
 func (c *Client) PrintHashes(target *core.BuildTarget, isTest bool) {
+	if target.IsFilegroup {
+		// Filegroups don't have an action, but their outputs are the important part anyway.
+		dg := c.digestMessage(c.targetOutputs(target.Label))
+		fmt.Printf("Outputs: %7d bytes: %s\n", dg.SizeBytes, dg.Hash)
+		return
+	}
 	actionDigest := c.unstampedBuildActionDigests.Get(target.Label)
 	fmt.Printf(" Action: %7d bytes: %s\n", actionDigest.SizeBytes, actionDigest.Hash)
 	if c.state.Config.Remote.DisplayURL != "" {
@@ -861,7 +918,16 @@ func (c *Client) DataRate() (int, int, int, int) {
 }
 
 // fetchRemoteFile sends a request to fetch a file using the remote asset API.
+// The asset server is responsible for caching fetches; we never read or write the action cache here, although
+// we do store results in the local metadata store (keyed by the action digest) to avoid repeated requests.
 func (c *Client) fetchRemoteFile(target *core.BuildTarget, actionDigest *pb.Digest) (*core.BuildMetadata, *pb.ActionResult, error) {
+	if !c.state.ShouldRebuild(target) {
+		if metadata, ar := c.retrieveLocalResults(target, actionDigest); metadata != nil {
+			log.Debug("Got locally cached results for %s %s", target.Label, c.actionURL(actionDigest, true))
+			metadata.Cached = true
+			return metadata, ar, nil
+		}
+	}
 	c.state.LogBuildResult(target, core.TargetBuilding, "Downloading...")
 	urls := target.AllURLs(c.state)
 	req := &fpb.FetchBlobRequest{
@@ -869,13 +935,13 @@ func (c *Client) fetchRemoteFile(target *core.BuildTarget, actionDigest *pb.Dige
 		Timeout:      durationpb.New(target.BuildTimeout),
 		Uris:         urls,
 	}
-	if c.state.VerifyHashes && (!c.state.NeedHashesOnly || !c.state.IsOriginalTargetOrParent(target)) {
-		if sri := subresourceIntegrity(target); sri != "" {
-			req.Qualifiers = []*fpb.Qualifier{{
-				Name:  "checksum.sri",
-				Value: sri,
-			}}
-		}
+	sri := subresourceIntegrity(target)
+	verify := sri != "" && c.state.VerifyHashes && (!c.state.NeedHashesOnly || !c.state.IsOriginalTargetOrParent(target))
+	if verify {
+		req.Qualifiers = []*fpb.Qualifier{{
+			Name:  "checksum.sri",
+			Value: sri,
+		}}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), target.BuildTimeout)
 	defer cancel()
@@ -883,9 +949,12 @@ func (c *Client) fetchRemoteFile(target *core.BuildTarget, actionDigest *pb.Dige
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed to download file: %s", err)
 	}
+	if resp.GetStatus().GetCode() != int32(codes.OK) {
+		return nil, nil, fmt.Errorf("Failed to download file: %s", resp.GetStatus().String())
+	}
 	c.state.LogBuildResult(target, core.TargetBuilding, "Downloaded.")
 	// If we get here, the blob exists in the CAS. Create an ActionResult corresponding to it.
-	outs := target.Outputs()
+	outs := target.Outputs(c.state.Graph)
 	ar := &pb.ActionResult{
 		OutputFiles: []*pb.OutputFile{{
 			Path:         outs[0],
@@ -893,101 +962,79 @@ func (c *Client) fetchRemoteFile(target *core.BuildTarget, actionDigest *pb.Dige
 			IsExecutable: target.IsBinary,
 		}},
 	}
-	if _, err := c.client.UpdateActionResult(context.Background(), &pb.UpdateActionResultRequest{
-		InstanceName: c.instance,
-		ActionDigest: actionDigest,
-		ActionResult: ar,
-	}); err != nil {
-		return nil, nil, fmt.Errorf("Error updating action result: %s", err)
+	md, err := c.buildMetadata(target, ar, false, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The action digest encodes the hashes we expect, so only store this if we've actually verified against them
+	// (or there were none to verify against); otherwise e.g. `plz hash --update` could satisfy a later build.
+	if verify || sri == "" {
+		c.locallyCacheResults(target, actionDigest, md)
+	}
+	return md, ar, nil
+}
+
+// remoteFileActionResult reconstructs the action result for a remote file from its recorded outputs.
+func (c *Client) remoteFileActionResult(target *core.BuildTarget) (*pb.ActionResult, error) {
+	outs := c.targetOutputs(target.Label)
+	if outs == nil || len(outs.Files) != 1 {
+		return nil, fmt.Errorf("No outputs recorded for remote file %s", target)
+	}
+	f := outs.Files[0]
+	return &pb.ActionResult{
+		OutputFiles: []*pb.OutputFile{{
+			Path:         f.Name,
+			Digest:       f.Digest,
+			IsExecutable: f.IsExecutable,
+		}},
+	}, nil
+}
+
+// buildTextFile "builds" a text file by uploading its contents to the CAS.
+// The ActionResult is constructed locally and never written to the action cache.
+func (c *Client) buildTextFile(target *core.BuildTarget, command *pb.Command) (*core.BuildMetadata, *pb.ActionResult, error) {
+	if len(command.OutputPaths) != 1 {
+		return nil, nil, fmt.Errorf("text_file %s should have a single output, has %d", target.Label, len(command.OutputPaths))
+	}
+	content, err := target.GetFileContent(c.state)
+	if err != nil {
+		return nil, nil, err
+	}
+	entry := uploadinfo.EntryFromBlob([]byte(content))
+	if err := c.uploadIfMissing(context.Background(), []*uploadinfo.Entry{entry}); err != nil {
+		return nil, nil, err
+	}
+	ar := &pb.ActionResult{
+		OutputFiles: []*pb.OutputFile{{
+			Path:         command.OutputPaths[0],
+			Digest:       entry.Digest.ToProto(),
+			IsExecutable: target.IsBinary,
+		}},
 	}
 	md, err := c.buildMetadata(target, ar, false, false)
 	return md, ar, err
 }
 
-// buildFilegroup "builds" a single filegroup target.
-func (c *Client) buildFilegroup(target *core.BuildTarget, command *pb.Command, actionDigest *pb.Digest) (*core.BuildMetadata, *pb.ActionResult, error) {
-	inputDir, err := c.uploadInputDir(nil, target, false) // We don't need to actually upload the inputs here, that is already done.
+// writeTextFile writes the output of a text_file target directly, instead of downloading it from the CAS.
+func (c *Client) writeTextFile(target *core.BuildTarget, digest *pb.Digest) error {
+	outs := target.FullOutputs(c.state.Graph)
+	if len(outs) != 1 {
+		return fmt.Errorf("text_file %s should have a single output, has %d", target.Label, len(outs))
+	}
+	content, err := target.GetFileContent(c.state)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	ar := &pb.ActionResult{}
-	if err := c.uploadBlobs(func(ch chan<- *uploadinfo.Entry) error {
-		defer close(ch)
-		inputDir.Build(ch)
-		for _, out := range command.OutputPaths {
-			if d, f := inputDir.Node(filepath.Join(target.PackageDir(), out)); d != nil {
-				entry, digest := c.protoEntry(inputDir.Tree(filepath.Join(target.PackageDir(), out)))
-				ch <- entry
-				ar.OutputDirectories = append(ar.OutputDirectories, &pb.OutputDirectory{
-					Path:       out,
-					TreeDigest: digest,
-				})
-			} else if f != nil {
-				ar.OutputFiles = append(ar.OutputFiles, &pb.OutputFile{
-					Path:         out,
-					Digest:       f.Digest,
-					IsExecutable: f.IsExecutable,
-				})
-			} else {
-				// Of course, we should not get here (classic developer things...)
-				return fmt.Errorf("Missing output from filegroup: %s", out)
-			}
-		}
-		return nil
-	}); err != nil {
-		return nil, nil, err
+	if err := c.removeOutputs(target); err != nil {
+		return err
+	} else if err := fs.EnsureDir(outs[0]); err != nil {
+		return err
+	} else if err := os.WriteFile(outs[0], []byte(content), target.OutMode()); err != nil {
+		return err
 	}
-	if _, err := c.client.UpdateActionResult(context.Background(), &pb.UpdateActionResultRequest{
-		InstanceName: c.instance,
-		ActionDigest: actionDigest,
-		ActionResult: ar,
-	}); err != nil {
-		return nil, nil, fmt.Errorf("Error updating action result: %s", err)
-	}
-	md, err := c.buildMetadata(target, ar, false, false)
-	if err != nil {
-		return nil, nil, err
-	}
-	c.locallyCacheResults(target, actionDigest, md)
-	return md, ar, nil
-}
-
-// buildTextFile "builds" uploads a text file to the CAS
-func (c *Client) buildTextFile(state *core.BuildState, target *core.BuildTarget, command *pb.Command, actionDigest *pb.Digest) (*core.BuildMetadata, *pb.ActionResult, error) {
-	ar := &pb.ActionResult{}
-	if err := c.uploadBlobs(func(ch chan<- *uploadinfo.Entry) error {
-		defer close(ch)
-		if len(command.OutputPaths) != 1 {
-			return fmt.Errorf("text_file %s should have a single output, has %d", target.Label, len(command.OutputPaths))
-		}
-		content, err := target.GetFileContent(state)
-		if err != nil {
-			return err
-		}
-		entry := uploadinfo.EntryFromBlob([]byte(content))
-		ch <- entry
-		ar.OutputFiles = append(ar.OutputFiles, &pb.OutputFile{
-			Path:         command.OutputPaths[0],
-			Digest:       entry.Digest.ToProto(),
-			IsExecutable: target.IsBinary,
-		})
-		return nil
-	}); err != nil {
-		return nil, nil, err
-	}
-	if _, err := c.client.UpdateActionResult(context.Background(), &pb.UpdateActionResultRequest{
-		InstanceName: c.instance,
-		ActionDigest: actionDigest,
-		ActionResult: ar,
-	}); err != nil {
-		return nil, nil, fmt.Errorf("Error updating action result: %s", err)
-	}
-	md, err := c.buildMetadata(target, ar, false, false)
-	if err != nil {
-		return nil, nil, err
-	}
-	c.locallyCacheResults(target, actionDigest, md)
-	return md, ar, nil
+	c.recordAttrs(target, digest)
+	c.state.LogBuildResult(target, core.TargetBuilt, "Built")
+	return nil
 }
 
 // logActionResult logs the state of an action while it's building or testing

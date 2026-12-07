@@ -7,7 +7,6 @@ go_library(
     pgo_file = "//:pgo",
     visibility = ["PUBLIC"],
     deps = [
-        "///third_party/go/github.com_karrick_godirwalk//:godirwalk",
         "///third_party/go/github.com_peterebden_go-deferred-regex//:go-deferred-regex",
         "///third_party/go/github.com_pkg_xattr//:xattr",
         "//src/cli/logging",
@@ -26,10 +25,8 @@ go_test(
     data = ["test_data"],
     deps = [
         ":fs",
-        "///third_party/go/github.com_cespare_xxhash_v2//:v2",
         "///third_party/go/github.com_stretchr_testify//assert",
         "///third_party/go/github.com_stretchr_testify//require",
-        "///third_party/go/github.com_zeebo_blake3//:blake3",
     ],
 )
 

@@ -30,6 +30,7 @@
   <li>
     <span>
       <code class="code">.plzconfig.*</code> read from <code class="code">--profile</code>
+      or <code class="code">PLZ_CONFIG_PROFILE</code>
       (e.g. <code class="code">--profile=remote</code>)</span>
   </li>
   <li>
@@ -43,7 +44,11 @@
   This is achieved by having a sibling config file with the name ending with the
   profile name (i.e. <code class="code" >.plzconfig.remote</code>, <code class="code"
   >.plzconfig_linux_amd64.remote</code>, etc.) and running the command with the
-  <code class="code">--profile</code> flag set (ie. <code class="code">--profile=remote</code>).
+  <code class="code">--profile</code> flag set (ie. <code class="code">--profile=remote</code>)
+  or the <code class="code">PLZ_CONFIG_PROFILE</code> environment variable set (e.g.
+  <code class="code">PLZ_CONFIG_PROFILE=remote</code>). Multiple profiles can be specified in
+  <code class="code">PLZ_CONFIG_PROFILE</code> separated by semicolons (e.g.
+  <code class="code">PLZ_CONFIG_PROFILE="remote;dev"</code>).
 </p>
 
 <p>
@@ -367,7 +372,7 @@
       <div>
         <h3 class="mt1 f6 lh-title" id="parse.gitfunctions">GitFunctions</h3>
         <p>
-          Activates built-in functions git_branch, git_commit, git_show and git_state. If disabled they will not be usable at parse time. Defaults to true.
+          Activates built-in functions git_branch, git_commit, git_show, git_state and git_tags. If disabled they will not be usable at parse time. Defaults to true.
         </p>
       </div>
     </li>
@@ -790,6 +795,13 @@
     </li>
     <li>
       <div>
+        <h3 class="mt1 f6 lh-title" id="build.additionalcacerts">AdditionalCACerts</h3>
+
+        <p>{{ index .ConfigHelpText "build.additionalcacerts" }}</p>
+      </div>
+    </li>
+    <li>
+      <div>
         <h3 class="mt1 f6 lh-title" id="build.hashcheckers">HashCheckers</h3>
 
         <p>{{ index .ConfigHelpText "build.hashcheckers" }}</p>
@@ -965,6 +977,19 @@
     </li>
     <li>
       <div>
+        <h3 class="mt1 f6 lh-title" id="remote.casconnections">
+          CASConnections <span class="normal">(int)</span>
+        </h3>
+
+        <p>
+          Number of connections to open to the CAS server. More connections can
+          improve throughput for large transfers, at the cost of more load on the
+          server. Defaults to 4.
+        </p>
+      </div>
+    </li>
+    <li>
+      <div>
         <h3 class="mt1 f6 lh-title" id="remote.name">Name</h3>
 
         <p>
@@ -990,6 +1015,12 @@
       <div>
         <h3 class="mt1 f6 lh-title" id="remote.displayurl">DisplayUrl</h3>
         <p>{{ index .ConfigHelpText "remote.displayurl" }}</p>
+      </div>
+    </li>
+    <li>
+      <div>
+        <h3 class="mt1 f6 lh-title" id="remote.authcommand">AuthCommand</h3>
+        <p>{{ index .ConfigHelpText "remote.authcommand" }}</p>
       </div>
     </li>
     <li>
@@ -1030,6 +1061,12 @@
     </li>
     <li>
       <div>
+        <h3 class="mt1 f6 lh-title" id="remote.suppressversioncheck">SuppressVersionCheck <span class="normal">(bool)</span></h3>
+        <p>{{ index .ConfigHelpText "remote.suppressversioncheck" }}</p>
+      </div>
+    </li>
+    <li>
+      <div>
         <h3 class="mt1 f6 lh-title" id="remote.shell">Shell </h3>
         <p>{{ index .ConfigHelpText "remote.shell" }}</p>
       </div>
@@ -1050,6 +1087,12 @@
       <div>
         <h3 class="mt1 f6 lh-title" id="remote.buildid">BuildId</h3>
         <p>{{ index .ConfigHelpText "remote.buildid" }}</p>
+      </div>
+    </li>
+    <li>
+      <div>
+        <h3 class="mt1 f6 lh-title" id="remote.grpcmetadata">BuildId</h3>
+        <p>{{ index .ConfigHelpText "remote.grpcmetadata" }}</p>
       </div>
     </li>
   </ul>
@@ -1073,15 +1116,9 @@
     <li>
       <div>
         <h3 class="mt1 f6 lh-title" id="cache.dircachehighwatermark">
-          DirCacheHighWaterMark <span class="normal">(size)</span>
+          DirCacheHighWaterMark <span class="normal">(size or percentage)</span>
         </h3>
-
-        <p>
-          Starts cleaning the directory cache when it is over this number of
-          bytes.<br />
-          Can also be given with human-readable suffixes like 10G, 200MB etc.
-          Defaults to <code class="code">10GiB</code>.
-        </p>
+        <p>{{ index .ConfigHelpText "cache.dircachehighwatermark" }}</p>
       </div>
     </li>
     <li>
@@ -1089,11 +1126,23 @@
         <h3 class="mt1 f6 lh-title" id="cache.dircachelowwatermark">
           DirCacheLowWaterMark <span class="normal">(size)</span>
         </h3>
-
-        <p>
-          When cleaning the directory cache, it's reduced to at most this size.
-          Defaults to <code class="code">8GiB</code>.
-        </p>
+        <p>{{ index .ConfigHelpText "cache.dircachelowwatermark" }}</p>
+      </div>
+    </li>
+    <li>
+      <div>
+        <h3 class="mt1 f6 lh-title" id="cache.dircachemaxage">
+          DirCacheMaxAge <span class="normal">(duration)</span>
+        </h3>
+        <p>{{ index .ConfigHelpText "cache.dircachemaxage" }}</p>
+      </div>
+    </li>
+    <li>
+      <div>
+        <h3 class="mt1 f6 lh-title" id="cache.dircacheminfreespace">
+          DirCacheMinFreeSpace <span class="normal">(size or percentage)</span>
+        </h3>
+        <p>{{ index .ConfigHelpText "cache.dircacheminfreespace" }}</p>
       </div>
     </li>
     <li>

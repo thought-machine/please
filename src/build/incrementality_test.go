@@ -30,6 +30,7 @@ var KnownFields = map[string]bool{
 	"Commands":                    true,
 	"NeedsTransitiveDependencies": true,
 	"Local":                       true,
+	"SrcListFiles":                true,
 	"OptionalOutputs":             true,
 	"OutputIsComplete":            true,
 	"Requires":                    true,
@@ -57,12 +58,13 @@ var KnownFields = map[string]bool{
 	"Test": true, // We hash the children of this
 
 	// Contribute to the runtime hash
-	"Test.Sandbox":    true,
-	"Test.Commands":   true,
-	"Test.Command":    true,
-	"Test.tools":      true,
-	"Test.namedTools": true,
-	"Test.Outputs":    true,
+	"Test.Sandbox":         true,
+	"Test.Commands":        true,
+	"Test.Command":         true,
+	"Test.ArgsPlaceholder": true,
+	"Test.tools":           true,
+	"Test.namedTools":      true,
+	"Test.Outputs":         true,
 
 	// These don't need to be hashed
 	"Test.NoOutput":   true,
@@ -80,9 +82,12 @@ var KnownFields = map[string]bool{
 	"Debug.namedTools": true,
 
 	// These only contribute to the runtime hash, not at build time.
-	"Data":              true,
-	"NamedData":         true,
-	"ContainerSettings": true,
+	"runtimeDependencies":                 true,
+	"RuntimeDependenciesFromSources":      true,
+	"RuntimeDependenciesFromDependencies": true,
+	"Data":                                true,
+	"NamedData":                           true,
+	"ContainerSettings":                   true,
 
 	// These would ideally not contribute to the hash, but we need that at present
 	// because we don't have a good way to force a recheck of its reverse dependencies.
@@ -106,6 +111,7 @@ var KnownFields = map[string]bool{
 	"mutex":                  true,
 	"dependenciesRegistered": true,
 	"finishedBuilding":       true,
+	"ModifiedByCallback":     true,
 
 	// Used to save the rule hash rather than actually being hashed itself.
 	"RuleHash": true,

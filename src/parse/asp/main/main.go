@@ -4,12 +4,15 @@
 package main
 
 import (
+	"cmp"
+	"context"
 	"fmt"
 	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -63,7 +66,7 @@ func parseFile(pkg *core.Package, p *asp.Parser, filename string) error {
 		}
 		return err
 	}
-	return p.ParseFile(pkg, nil, nil, 0, nil, filename)
+	return p.ParseFile(context.Background(), pkg, nil, nil, nil, filename)
 }
 
 type assignment struct {
@@ -98,7 +101,7 @@ func walkAST(v reflect.Value, types []reflect.Type, callbacks []reflect.Value) {
 		return true
 	}
 
-	if v.Kind() == reflect.Ptr && !v.IsNil() {
+	if v.Kind() == reflect.Pointer && !v.IsNil() {
 		walkAST(v.Elem(), types, callbacks)
 	} else if v.Kind() == reflect.Slice {
 		for i := 0; i < v.Len(); i++ {
@@ -157,8 +160,8 @@ func checkAST(stmts []*asp.Statement, parentScopes ...map[string]assignment) (er
 			errs = append(errs, assign)
 		}
 	}
-	sort.Slice(errs, func(i, j int) bool {
-		return errs[i].Pos < errs[j].Pos
+	slices.SortFunc(errs, func(a, b assignment) int {
+		return cmp.Compare(a.Pos, b.Pos)
 	})
 	return errs
 }
@@ -232,7 +235,7 @@ func main() {
 	var wg sync.WaitGroup
 	wg.Add(opts.NumThreads)
 	total := len(opts.Args.BuildFiles)
-	p := asp.NewParser(state)
+	p := asp.NewParser(state, nil)
 
 	log.Debug("Loading built-in build rules...")
 	dir, _ := rules.AllAssets()

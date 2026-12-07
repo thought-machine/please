@@ -24,15 +24,20 @@ type displayer interface {
 	Update(targets []buildingTarget)
 	Close()
 	Frequency() time.Duration
+	ShowInitialUpdate() bool
 }
 
-func setupDisplayer(state *core.BuildState, plain bool) displayer {
+func setupDisplayer(state *core.BuildState, progress Progress, plain bool) displayer {
 	if plain {
-		return &plainDisplay{state: state}
+		return &plainDisplay{
+			state:    state,
+			progress: progress,
+		}
 	}
 	cli.CurrentBackend.SetPassthrough(false, state.Config.Display.MaxWorkers, state.Watch)
 	return &interactiveDisplay{
 		state:      state,
+		progress:   progress,
 		numWorkers: state.Config.Please.NumThreads,
 		maxWorkers: state.Config.Display.MaxWorkers,
 		numRemote:  state.Config.NumRemoteExecutors(),
@@ -41,7 +46,8 @@ func setupDisplayer(state *core.BuildState, plain bool) displayer {
 }
 
 type plainDisplay struct {
-	state *core.BuildState
+	state    *core.BuildState
+	progress Progress
 }
 
 func (d *plainDisplay) Update(targets []buildingTarget) {
@@ -49,11 +55,11 @@ func (d *plainDisplay) Update(targets []buildingTarget) {
 	log.Notice(
 		"Build running for %s, %d / %d tasks done (%d left), %s busy, parsing %s",
 		time.Since(d.state.StartTime).Round(time.Second),
-		d.state.NumDone(),
-		d.state.NumActive(),
-		d.state.NumActive()-d.state.NumDone(),
+		d.progress.NumDone(),
+		d.progress.NumTotal(),
+		d.progress.NumTotal()-d.progress.NumDone(),
 		pluralise(localbusy+remotebusy, "worker", "workers"),
-		pluralise(int(d.state.Parses().Load()), "BUILD file", "BUILD files"),
+		pluralise(d.progress.NumParsing(), "BUILD file", "BUILD files"),
 	)
 }
 
@@ -76,8 +82,13 @@ func (d *plainDisplay) Frequency() time.Duration {
 
 func (d *plainDisplay) Close() {}
 
+func (d *plainDisplay) ShowInitialUpdate() bool {
+	return false
+}
+
 type interactiveDisplay struct {
 	state                                               *core.BuildState
+	progress                                            Progress
 	numWorkers, maxWorkers, numRemote, maxRows, maxCols int
 	stats                                               bool
 	lines, lastLines                                    int // mutable - records how many rows we've printed this time
@@ -85,7 +96,7 @@ type interactiveDisplay struct {
 }
 
 func (d *interactiveDisplay) Close() {
-	setWindowTitle(d.state, false)
+	setWindowTitle(d.state, d.progress, false)
 	d.moveToFirstLine()
 	d.printf("${CLEAR_END}")
 	d.flush()
@@ -96,13 +107,22 @@ func (d *interactiveDisplay) Frequency() time.Duration {
 	return 50 * time.Millisecond
 }
 
+func (d *interactiveDisplay) ShowInitialUpdate() bool {
+	return true
+}
+
 func (d *interactiveDisplay) Update(targets []buildingTarget) {
 	d.maxRows, d.maxCols = cli.CurrentBackend.MaxDimensions()
 	d.moveToFirstLine()
 	d.printLines(targets)
-	for _, line := range cli.CurrentBackend.Output() {
-		d.printf("${ERASE_AFTER}%s\n", line)
+	logs := cli.CurrentBackend.Output()
+	if len(logs) > 0 {
+		d.printf("${ERASE_AFTER}Messages:\n")
 		d.lines++
+		for _, line := range logs {
+			d.printf("${ERASE_AFTER}%s\n", line)
+			d.lines++
+		}
 	}
 	// Clean out any lines that were visible last time but are not now.
 	if d.lines < d.lastLines {
@@ -111,7 +131,7 @@ func (d *interactiveDisplay) Update(targets []buildingTarget) {
 		}
 		d.printf("\x1b[%dA", d.lastLines-d.lines) // Move back up again
 	}
-	setWindowTitle(d.state, true)
+	setWindowTitle(d.state, d.progress, true)
 	d.flush()
 }
 
@@ -129,9 +149,9 @@ func (d *interactiveDisplay) printLines(targets []buildingTarget) {
 	localActive, remoteActive := countActive(targets)
 	totalActive := localActive + remoteActive
 	if d.numRemote > 0 {
-		d.printf("Building [%d/%d, %2d/%d local, %3d/%d remote, %3.1fs]:\n", d.state.NumDone(), d.state.NumActive(), localActive, d.numWorkers, remoteActive, d.numRemote, time.Since(d.state.StartTime).Seconds())
+		d.printf("Building [%d/%d, %2d/%d local, %3d/%d remote, %3.1fs]:\n", d.progress.NumDone(), d.progress.NumTotal(), localActive, d.numWorkers, remoteActive, d.numRemote, time.Since(d.state.StartTime).Seconds())
 	} else {
-		d.printf("Building [%d/%d, %3.1fs]:\n", d.state.NumDone(), d.state.NumActive(), time.Since(d.state.StartTime).Seconds())
+		d.printf("Building [%d/%d, %3.1fs]:\n", d.progress.NumDone(), d.progress.NumTotal(), time.Since(d.state.StartTime).Seconds())
 	}
 	d.lines++
 	if d.stats {
@@ -245,25 +265,37 @@ func (d *interactiveDisplay) flush() {
 }
 
 func (d *interactiveDisplay) lprintfPrepare(cols int, s string) string {
-	if len(s) < cols {
+	if len(s) < cols && !strings.ContainsRune(s, '\t') {
 		return s // it's short enough, nice and simple
 	}
 	// Okay, it's too long. Tricky thing: ANSI escape codes don't count for width
 	// so we need to count without those. Bonus: make an effort to be unicode-aware.
 	written := 0
 	inAnsiCode := false
+	ansiStart := false
 	d.lineBuf.Reset()
 	for _, rune := range s {
 		if inAnsiCode {
 			d.lineBuf.WriteRune(rune)
-			if rune == 'm' {
+			// CSI sequences (e.g. \x1b[1m, \x1b[K) end on any byte in the range 0x40-0x7E,
+			// excluding the opening [.
+			if (!ansiStart || rune != '[') && rune >= 0x40 && rune <= 0x7E {
 				inAnsiCode = false
 			}
+			ansiStart = false
 		} else if rune == '\x1b' {
 			d.lineBuf.WriteRune(rune)
 			inAnsiCode = true
+			ansiStart = true
 		} else if rune == '\n' {
 			d.lineBuf.WriteRune(rune)
+			written = 0
+		} else if rune == '\t' {
+			// Tabs are one character but can take up to 8 columns. Expand them so we know exactly how wide they are.
+			for n := 8 - written%8; n > 0 && written < cols-3; n-- {
+				d.lineBuf.WriteByte(' ')
+				written++
+			}
 		} else if written == cols-3 {
 			d.lineBuf.WriteString("...")
 			written += 3
@@ -276,14 +308,14 @@ func (d *interactiveDisplay) lprintfPrepare(cols int, s string) string {
 }
 
 // setWindowTitle sets the title of the current shell window based on the current build state.
-func setWindowTitle(state *core.BuildState, running bool) {
+func setWindowTitle(state *core.BuildState, progress Progress, running bool) {
 	if !state.Config.Display.UpdateTitle {
 		return
 	}
 	if running {
 		SetWindowTitle("plz: finishing up")
 	} else {
-		SetWindowTitle(fmt.Sprintf("plz: %d / %d tasks, %3.1fs", state.NumDone(), state.NumActive(), time.Since(state.StartTime).Seconds()))
+		SetWindowTitle(fmt.Sprintf("plz: %d / %d tasks, %3.1fs", progress.NumDone(), progress.NumTotal(), time.Since(state.StartTime).Seconds()))
 	}
 }
 

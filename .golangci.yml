@@ -34,6 +34,14 @@ linters:
         - shadow # Probably not useful enough to clean everything up
         - fieldalignment # TODO(peterebden): Should clean up these warnings and enable (although they are pretty finicky)
       enable-all: true
+      settings:
+        printf:
+          funcs:
+            # These panic with fmt.Errorf(msg, args...) under the hood, so treating them as
+            # printf wrappers lets vet check their format strings/args like any other Errorf call.
+            - (*github.com/thought-machine/please/src/parse/asp.scope).Error
+            - (*github.com/thought-machine/please/src/parse/asp.scope).Assert
+            - (*github.com/thought-machine/please/src/parse/asp.scope).NAssert
     perfsprint:
       errorf: false # Sometimes it's easier not to import another package
   exclusions:
@@ -102,11 +110,20 @@ linters:
           - staticcheck
         path: (.+)\.go$
         text: ST1005
+      # REAPI marks fields deprecated as it evolves, but we still need them to stay compatible with
+      # servers speaking older versions.
+      - linters:
+          - staticcheck
+        path: (.+)\.go$
+        text: 'SA1019: .*github\.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2\.'
     paths:
       - test_data
       - third_party$
+      - ^plz-out$
       - builtin$
       - examples$
+      - tree
+      - plz-out
 formatters:
   enable:
     - gci
@@ -122,5 +139,9 @@ formatters:
     paths:
       - test_data
       - third_party$
+      - ^tree$
+      - ^plz-out$
       - builtin$
       - examples$
+      - tree
+      - plz-out

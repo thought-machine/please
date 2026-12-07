@@ -3,6 +3,7 @@ package build
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/hashicorp/go-multierror"
 	"github.com/hashicorp/go-retryablehttp"
 
+	"github.com/thought-machine/please/src/audit"
 	"github.com/thought-machine/please/src/cli"
 	"github.com/thought-machine/please/src/cli/logging"
 	"github.com/thought-machine/please/src/core"
@@ -39,6 +41,7 @@ var errStop = fmt.Errorf("stopping build")
 // httpClient is the shared http client that we use for fetching remote files.
 var httpClient *retryablehttp.Client
 var httpClientOnce sync.Once
+var httpClientErr error
 var httpClientLimiter chan struct{}
 
 var successfulRemoteTargetBuildDuration = metrics.NewHistogramVec(
@@ -58,31 +61,29 @@ var successfulLocalTargetBuildDuration = metrics.NewHistogramVec(
 )
 
 // Build implements the core logic for building a single target.
-func Build(state *core.BuildState, target *core.BuildTarget, remote bool) {
+func Build(ctx context.Context, state *core.BuildState, target *core.BuildTarget, remote bool) error {
 	state = state.ForTarget(target)
 	target.SetState(core.Building)
 	start := time.Now()
-	if err := buildTarget(state, target, remote); err != nil {
+	if err := buildTarget(ctx, state, target, remote); err != nil {
 		if errors.Is(err, errStop) {
 			target.SetState(core.Stopped)
 			state.LogBuildResult(target, core.TargetBuildStopped, "Build stopped")
-			return
+			return nil
 		}
 		state.LogBuildError(target.Label, core.TargetBuildFailed, err, "Build failed: %s", err)
-		if err := RemoveOutputs(target); err != nil {
+		if err := RemoveOutputs(state, target); err != nil {
 			log.Errorf("Failed to remove outputs for %s: %s", target.Label, err)
 		}
 		target.SetState(core.Failed)
-		target.FinishBuild()
-		return
+		return err
 	}
 	if remote {
 		successfulRemoteTargetBuildDuration.WithLabelValues(metrics.CILabel).Observe(float64(time.Since(start).Milliseconds()))
 	} else {
 		successfulLocalTargetBuildDuration.WithLabelValues(metrics.CILabel).Observe(float64(time.Since(start).Milliseconds()))
 	}
-	// Mark the target as having finished building.
-	target.FinishBuild()
+	return nil
 }
 
 func validateBuildTargetBeforeBuild(state *core.BuildState, target *core.BuildTarget) error {
@@ -91,7 +92,7 @@ func validateBuildTargetBeforeBuild(state *core.BuildState, target *core.BuildTa
 	}
 	// We can't do this check until build time, until then we don't know what all the outputs
 	// will be (eg. for filegroups that collect outputs of other rules).
-	if err := target.CheckDuplicateOutputs(); err != nil {
+	if err := target.CheckDuplicateOutputs(state.Graph); err != nil {
 		return err
 	}
 
@@ -135,7 +136,7 @@ func prepareOnly(state *core.BuildState, target *core.BuildTarget) error {
 		return errStop
 	}
 
-	if err := prepareDirectories(target); err != nil {
+	if err := prepareDirectories(state, target); err != nil {
 		return err
 	}
 	if err := prepareSources(state, state.Graph, target); err != nil {
@@ -160,7 +161,7 @@ func prepareOnly(state *core.BuildState, target *core.BuildTarget) error {
 //     b) attempt to fetch the outputs from the cache based on the output hash
 //  3. Actually build the rule
 //  4. Store result in the cache
-func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely bool) (err error) {
+func buildTarget(ctx context.Context, state *core.BuildState, target *core.BuildTarget, runRemotely bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if e, ok := r.(error); ok {
@@ -181,7 +182,7 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 	// This must run before we can leave this function successfully by any path.
 	if target.PreBuildFunction != nil {
 		log.Debug("Running pre-build function for %s", target.Label)
-		if err := state.Parser.RunPreBuildFunction(state, target); err != nil {
+		if err := state.Parser.RunPreBuildFunction(ctx, state, target); err != nil {
 			return err
 		}
 		log.Debug("Finished pre-build function for %s", target.Label)
@@ -209,11 +210,17 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 	} else {
 		// Wait if another process is currently building this target
 		state.LogBuildResult(target, core.TargetBuilding, "Acquiring target lock...")
-		file := core.AcquireExclusiveFileLock(target.BuildLockFile())
+		file, err := core.AcquireExclusiveFileLock(target.BuildLockFile())
+		if err != nil {
+			return err
+		}
 		defer core.ReleaseFileLock(file)
 		state.LogBuildResult(target, core.TargetBuilding, "Preparing...")
 
 		// Ensure we have downloaded any previous dependencies if that's relevant.
+		if state.RemoteClient != nil {
+			state.LogBuildResult(target, core.TargetBuilding, "Downloading inputs...")
+		}
 		if err := state.DownloadInputsIfNeeded(target, false); err != nil {
 			return err
 		}
@@ -237,7 +244,7 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 				addOutDirOutsFromMetadata(target, metadata)
 
 				if target.PostBuildFunction != nil {
-					if err := runPostBuildFunction(state, target, string(metadata.Stdout), ""); err != nil {
+					if err := runPostBuildFunction(ctx, state, target, string(metadata.Stdout), ""); err != nil {
 						log.Warning("Error from post-build function for %s: %s; will rebuild", target.Label, err)
 					}
 				}
@@ -277,7 +284,7 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 			return nil
 		}
 
-		if err := prepareDirectories(target); err != nil {
+		if err := prepareDirectories(state, target); err != nil {
 			return fmt.Errorf("Error preparing directories for %s: %s", target.Label, err)
 		}
 
@@ -285,7 +292,7 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 		//
 		// N.B. Important we do not go through state.TargetHasher here since it memoises and
 		//      this calculation might be incorrect.
-		oldOutputHash := outputHashOrNil(target, target.FullOutputs(), state.PathHasher, state.PathHasher.NewHash)
+		oldOutputHash := outputHashOrNil(target, target.FullOutputs(state.Graph), state.PathHasher, state.PathHasher.NewHash)
 		cacheKey = mustShortTargetHash(state, target)
 
 		if state.Cache != nil && !runRemotely && !state.ShouldRebuild(target) {
@@ -297,7 +304,7 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 					addOutDirOutsFromMetadata(target, metadata)
 					if target.PostBuildFunction != nil && !haveRunPostBuildFunction {
 						postBuildOutput = string(metadata.Stdout)
-						if err := runPostBuildFunction(state, target, postBuildOutput, ""); err != nil {
+						if err := runPostBuildFunction(ctx, state, target, postBuildOutput, ""); err != nil {
 							return err
 						}
 					}
@@ -338,12 +345,12 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 	}
 
 	if target.PostBuildFunction != nil {
-		outs := target.Outputs()
-		if err := runPostBuildFunction(state, target, string(metadata.Stdout), postBuildOutput); err != nil {
+		outs := target.Outputs(state.Graph)
+		if err := runPostBuildFunction(ctx, state, target, string(metadata.Stdout), postBuildOutput); err != nil {
 			return err
 		}
 
-		if runRemotely && len(outs) != len(target.Outputs()) {
+		if runRemotely && len(outs) != len(target.Outputs(state.Graph)) {
 			// postBuildFunction has changed the target - must rebuild it
 			log.Info("Rebuilding %s after post-build function", target)
 			metadata, err = state.RemoteClient.Build(target)
@@ -358,16 +365,20 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 	if runRemotely {
 		if metadata.Cached {
 			target.SetState(core.ReusedRemotely)
-			state.LogBuildResult(target, core.TargetBuilt, "Reused existing action")
 		} else {
 			target.SetState(core.BuiltRemotely)
-			state.LogBuildResult(target, core.TargetBuilt, "Built remotely")
 		}
+		// Download before reporting the target as built, so it's still shown as active while that happens.
 		if state.ShouldDownload(target) {
 			if err := state.EnsureDownloaded(target); err != nil {
 				return err
 			}
 			buildLinks(state, target)
+		}
+		if metadata.Cached {
+			state.LogBuildResult(target, core.TargetBuilt, "Reused existing action")
+		} else {
+			state.LogBuildResult(target, core.TargetBuilt, "Built remotely")
 		}
 		return nil
 	} else if err := StoreTargetMetadata(target, metadata); err != nil {
@@ -406,8 +417,10 @@ func buildTarget(state *core.BuildState, target *core.BuildTarget, runRemotely b
 	}
 	// Clean up the temporary directory once it's done.
 	if state.CleanWorkdirs {
-		if err := fs.RemoveAll(target.TmpDir()); err != nil {
-			log.Warning("Failed to remove temporary directory for %s: %s", target.Label, err)
+		tmpDir := target.TmpDir()
+		if err := cleanTmpDir(tmpDir); err != nil {
+			log.Warning("Failed to remove temporary directory for %q: %v", target.Label, err)
+			logStaleDirectoryContents(tmpDir)
 		}
 	}
 	if outputsChanged {
@@ -469,7 +482,7 @@ func retrieveArtifacts(state *core.BuildState, target *core.BuildTarget, oldOutp
 
 	cacheKey := mustShortTargetHash(state, target)
 
-	if md := retrieveFromCache(state.Cache, target, cacheKey, target.Outputs()); md != nil {
+	if md := retrieveFromCache(state.Cache, target, cacheKey, target.Outputs(state.Graph)); md != nil {
 		// Retrieve additional optional outputs from metadata
 		if len(md.OptionalOutputs) > 0 {
 			state.Cache.Retrieve(target, cacheKey, md.OptionalOutputs)
@@ -480,7 +493,7 @@ func retrieveArtifacts(state *core.BuildState, target *core.BuildTarget, oldOutp
 		newOutputHash, err := calculateAndCheckRuleHash(state, target)
 		if err != nil { // Most likely hash verification failure
 			log.Warning("Error retrieving cached artifacts for %s: %s", target.Label, err)
-			RemoveOutputs(target)
+			RemoveOutputs(state, target)
 			return false
 		} else if oldOutputHash == nil || !bytes.Equal(oldOutputHash, newOutputHash) {
 			target.SetState(core.Cached)
@@ -517,6 +530,7 @@ func runBuildCommand(state *core.BuildState, target *core.BuildTarget, command s
 	}
 	env := core.StampedBuildEnvironment(state, target, inputHash, filepath.Join(core.RepoRoot, target.TmpDir()), target.Stamp).ToSlice()
 	log.Debug("Building target %s\nENVIRONMENT:\n%s\n%s", target.Label, env, command)
+	audit.WriteBuildCommand(target.Label.String(), env, command)
 	out, combined, err := state.ProcessExecutor.ExecWithTimeoutShell(target, target.TmpDir(), env, target.BuildTimeout, state.ShowAllOutput, false, process.NewSandboxConfig(target.Sandbox, target.Sandbox), command)
 	if err != nil {
 		return nil, fmt.Errorf("Error building target %s: %s\n%s", target.Label, err, combined)
@@ -526,7 +540,7 @@ func runBuildCommand(state *core.BuildState, target *core.BuildTarget, command s
 
 // buildTextFile runs the build action for text_file() rules
 func buildTextFile(state *core.BuildState, target *core.BuildTarget) error {
-	outs := target.Outputs()
+	outs := target.Outputs(state.Graph)
 	if len(outs) != 1 {
 		return fmt.Errorf("text_file %s should have a single output, has %d", target.Label, len(outs))
 	}
@@ -541,14 +555,14 @@ func buildTextFile(state *core.BuildState, target *core.BuildTarget) error {
 }
 
 // prepareOutputDirectories creates any directories the target has declared it will output into as a nicety
-func prepareOutputDirectories(target *core.BuildTarget) error {
+func prepareOutputDirectories(state *core.BuildState, target *core.BuildTarget) error {
 	for _, dir := range target.OutputDirectories {
 		if err := prepareParentDirs(target, dir.Dir()); err != nil {
 			return err
 		}
 	}
 
-	for _, out := range target.Outputs() {
+	for _, out := range target.Outputs(state.Graph) {
 		if err := prepareParentDirs(target, out); err != nil {
 			return err
 		}
@@ -571,11 +585,11 @@ func prepareParentDirs(target *core.BuildTarget, out string) error {
 }
 
 // Prepares the temp and out directories for a target
-func prepareDirectories(target *core.BuildTarget) error {
+func prepareDirectories(state *core.BuildState, target *core.BuildTarget) error {
 	if err := prepareDirectory(target.TmpDir(), true); err != nil {
 		return err
 	}
-	if err := prepareOutputDirectories(target); err != nil {
+	if err := prepareOutputDirectories(state, target); err != nil {
 		return err
 	}
 	return prepareDirectory(target.OutDir(), false)
@@ -602,8 +616,15 @@ func prepareSources(state *core.BuildState, graph *core.BuildGraph, target *core
 		}
 	}
 	if target.Stamp {
-		if err := fs.WriteFile(bytes.NewReader(core.StampFile(state.Config, target)), filepath.Join(target.TmpDir(), target.StampFileName()), 0644); err != nil {
+		if err := fs.WriteFile(bytes.NewReader(core.StampFile(state, target)), filepath.Join(target.TmpDir(), target.StampFileName()), 0644); err != nil {
 			return err
+		}
+	}
+	if target.SrcListFiles {
+		for slf := range target.SourceListFiles(graph) {
+			if err := fs.WriteFile(bytes.NewReader(slf.Content), filepath.Join(target.TmpDir(), slf.Dirname, slf.Filename), 0644); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -690,7 +711,7 @@ func moveOutputs(state *core.BuildState, target *core.BuildTarget) ([]string, bo
 	changed := false
 	tmpDir := target.TmpDir()
 	outDir := target.OutDir()
-	outs := target.Outputs()
+	outs := target.Outputs(state.Graph)
 	allOuts := make([]string, len(outs), len(outs)+len(target.OutputDirectories))
 	for i, output := range outs {
 		allOuts[i] = output
@@ -770,8 +791,8 @@ func moveOutput(state *core.BuildState, target *core.BuildTarget, tmpOutput, rea
 }
 
 // RemoveOutputs removes all generated outputs for a rule.
-func RemoveOutputs(target *core.BuildTarget) error {
-	for _, output := range target.Outputs() {
+func RemoveOutputs(state *core.BuildState, target *core.BuildTarget) error {
+	for _, output := range target.Outputs(state.Graph) {
 		out := filepath.Join(target.OutDir(), output)
 		if err := fs.RemoveAll(out); err != nil {
 			return err
@@ -823,7 +844,7 @@ func calculateAndCheckRuleHash(state *core.BuildState, target *core.BuildTarget)
 	}
 	// Set appropriate permissions on outputs
 	if target.IsBinary {
-		for _, output := range target.FullOutputs() {
+		for _, output := range target.FullOutputs(state.Graph) {
 			// Walk through the output,
 			// if the output is a directory, apply output mode to the file instead of the directory
 			err := fs.Walk(output, func(path string, isDir bool) error {
@@ -881,7 +902,7 @@ func (h *targetHasher) SetHash(target *core.BuildTarget, hash []byte) {
 
 // outputHash calculates the output hash for a target, choosing an appropriate strategy.
 func (h *targetHasher) outputHash(target *core.BuildTarget) ([]byte, error) {
-	outs := target.FullOutputs()
+	outs := target.FullOutputs(h.State.Graph)
 	if len(outs) == 1 && fs.FileExists(outs[0]) {
 		return outputHash(target, outs, h.State.PathHasher, nil)
 	}
@@ -921,7 +942,7 @@ func checkRuleHashes(state *core.BuildState, target *core.BuildTarget, hash []by
 	if len(target.Hashes) == 0 {
 		return nil // nothing to check
 	}
-	outputs := target.FullOutputs()
+	outputs := target.FullOutputs(state.Graph)
 	hashes := target.UnprefixedHashes()
 	// Check if the hash we've already calculated matches any of these before we go off
 	// trying any other combinations.
@@ -977,7 +998,7 @@ func checkRuleHashesOfType(target *core.BuildTarget, hashes, outputs []string, h
 // In some cases it may have already run; if so we compare the previous output and warn
 // if the two differ (they must be deterministic to ensure it's a pure function, since there
 // are a few different paths through here and we guarantee to only run them once).
-func runPostBuildFunction(state *core.BuildState, target *core.BuildTarget, output, prevOutput string) error {
+func runPostBuildFunction(ctx context.Context, state *core.BuildState, target *core.BuildTarget, output, prevOutput string) error {
 	if prevOutput != "" {
 		if output != prevOutput {
 			log.Warning("The build output for %s differs from what we got back from the cache earlier.\n"+
@@ -988,7 +1009,7 @@ func runPostBuildFunction(state *core.BuildState, target *core.BuildTarget, outp
 		}
 		return nil
 	}
-	return state.Parser.RunPostBuildFunction(state, target, output)
+	return state.Parser.RunPostBuildFunction(ctx, state, target, output)
 }
 
 // checkLicences checks the licences for the target match what we've accepted / rejected in the config
@@ -1020,7 +1041,7 @@ func buildLinksOfType(state *core.BuildState, target *core.BuildTarget, prefix s
 		for _, dest := range labels {
 			destDir := filepath.Join(core.RepoRoot, os.Expand(dest, env.ReplaceEnvironment))
 			srcDir := filepath.Join(core.RepoRoot, target.OutDir())
-			for _, out := range target.Outputs() {
+			for _, out := range target.Outputs(state.Graph) {
 				if direct {
 					fs.LinkDestination(filepath.Join(srcDir, out), destDir, f)
 				} else {
@@ -1038,26 +1059,32 @@ func fetchRemoteFile(state *core.BuildState, target *core.BuildTarget) error {
 		httpClient = retryablehttp.NewClient()
 		httpClient.Logger = &cli.HTTPLogWrapper{Log: log}
 
+		transport := httpClient.HTTPClient.Transport.(*http.Transport)
 		if state.Config.Build.HTTPProxy != "" {
-			httpClient.HTTPClient.Transport = &http.Transport{
-				Proxy: http.ProxyURL(state.Config.Build.HTTPProxy.AsURL()),
-			}
+			transport.Proxy = http.ProxyURL(state.Config.Build.HTTPProxy.AsURL())
 		}
+		transport.TLSClientConfig, httpClientErr = state.Config.TLSConfig()
 
 		httpClient.HTTPClient.Timeout = time.Duration(state.Config.Build.Timeout)
 		httpClientLimiter = make(chan struct{}, state.Config.Build.ParallelDownloads)
 	})
+	if httpClientErr != nil {
+		return httpClientErr
+	}
 
 	if err := prepareDirectory(target.OutDir(), false); err != nil {
 		return err
-	} else if err := prepareDirectory(target.TmpDir(), false); err != nil {
+	}
+	if err := prepareDirectory(target.TmpDir(), false); err != nil {
 		return err
 	}
 	var err error
 	for _, src := range target.Sources {
 		if e := fetchOneRemoteFile(state, target, src.String()); e != nil {
 			err = multierror.Append(err, e)
+			audit.WriteRemoteFile(target.Label.Name, src.String(), false, err.Error())
 		} else {
+			audit.WriteRemoteFile(target.Label.Name, src.String(), true, "")
 			return nil
 		}
 	}
@@ -1070,7 +1097,8 @@ func fetchOneRemoteFile(state *core.BuildState, target *core.BuildTarget, url st
 
 	env := core.BuildEnvironment(state, target, filepath.Join(core.RepoRoot, target.TmpDir()))
 	url = os.Expand(url, env.ReplaceEnvironment)
-	tmpPath := filepath.Join(target.TmpDir(), target.Outputs()[0])
+	outputs := target.Outputs(state.Graph)
+	tmpPath := filepath.Join(target.TmpDir(), outputs[0])
 	f, err := os.Create(tmpPath)
 	if err != nil {
 		return err
@@ -1218,4 +1246,31 @@ func build(state *core.BuildState, target *core.BuildTarget, inputHash []byte) (
 		return metadata, err
 	}
 	return nil, fmt.Errorf("Persistent workers are no longer supported, found worker command: %s", workerCmd)
+}
+
+// logStaleDirectoryContents recursively logs the remaining contents of a
+// directory that os.RemoveAll failed to remove. This helps diagnose what is
+// still holding files open or creating files during cleanup.
+func logStaleDirectoryContents(dir string) {
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			log.Debug("  stale (walk error): %s: %v", path, err)
+			return nil
+		}
+		if path == dir {
+			return nil
+		}
+		rel, _ := filepath.Rel(dir, path)
+		info, ierr := d.Info()
+		if ierr != nil {
+			log.Debug("  stale: %s (stat failed: %v)", rel, ierr)
+			return nil
+		}
+		log.Debug("  stale: %s (type=%s, size=%d, mtime=%s)",
+			rel, d.Type(), info.Size(), info.ModTime().Format("15:04:05.000"))
+		return nil
+	})
+	if err != nil {
+		log.Debug("  could not walk remaining contents of %s: %v", dir, err)
+	}
 }

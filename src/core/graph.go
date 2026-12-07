@@ -5,24 +5,11 @@
 package core
 
 import (
-	"maps"
+	"iter"
 	"slices"
-	"sort"
-	"sync"
 
 	"github.com/thought-machine/please/src/cmap"
 )
-
-type labelSet map[BuildLabel]struct{}
-
-func (ls labelSet) add(l BuildLabel) {
-	ls[l] = struct{}{}
-}
-
-func (ls labelSet) contains(l BuildLabel) bool {
-	_, ok := ls[l]
-	return ok
-}
 
 // A BuildGraph contains all the loaded targets and packages and maintains their
 // relationships, especially reverse dependencies which are calculated here.
@@ -30,13 +17,11 @@ type BuildGraph struct {
 	// Map of all currently known targets by their label.
 	targets *cmap.Map[BuildLabel, *BuildTarget]
 	// Map of all currently known packages.
-	packages *cmap.Map[packageKey, *Package]
+	packages *cmap.ErrMap[packageKey, *Package]
 	// Registered subrepos, as a map of their name to their root.
 	subrepos *cmap.Map[string, *Subrepo]
-	// Subincludes that are subincluded by other subincludes
-	subincludeSubincludes map[BuildLabel]labelSet
-	// Use a mutex as a labelSet isn't atomic. We need to guard against inserting as well as mutating the value.
-	subincMux sync.Mutex
+	// All things that subinclude anything else - either packages or build definitions that themselves subinclude other things.
+	subincludes *cmap.Map[BuildLabel, []BuildLabel]
 }
 
 // AddTarget adds a new target to the graph.
@@ -60,6 +45,13 @@ func (graph *BuildGraph) Target(label BuildLabel) *BuildTarget {
 	return graph.targets.Get(label)
 }
 
+// TargetOrWait retrieves a target from the graph by label. If it doesn't exist yet, it returns a channel
+// that can be waited upon; it will be closed after AddTarget is called for the appropriate target.
+func (graph *BuildGraph) TargetOrWait(label BuildLabel) (*BuildTarget, <-chan struct{}) {
+	target, ch, _ := graph.targets.GetOrWait(label)
+	return target, ch
+}
+
 // TargetOrDie retrieves a target from the graph by label. Dies if the target doesn't exist.
 func (graph *BuildGraph) TargetOrDie(label BuildLabel) *BuildTarget {
 	target := graph.Target(label)
@@ -67,28 +59,6 @@ func (graph *BuildGraph) TargetOrDie(label BuildLabel) *BuildTarget {
 		log.Fatalf("Target %s not found in build graph\n", label)
 	}
 	return target
-}
-
-// WaitForTarget returns the given target, waiting for it to be added if it isn't yet.
-// It returns nil if the target finally turns out not to exist.
-func (graph *BuildGraph) WaitForTarget(label BuildLabel) *BuildTarget {
-	t, tch, _ := graph.targets.GetOrWait(label)
-	if t != nil {
-		return t
-	}
-	p, pch, _ := graph.packages.GetOrWait(packageKey{Name: label.PackageName, Subrepo: label.Subrepo})
-	if p != nil {
-		// Check target again to avoid race conditions
-		return graph.Target(label)
-	}
-	// Now we need to wait for either (hopefully) the target or its package to exist.
-	// Either the target will, which is fine, or if the package appears but the target doesn't
-	// we will conclude it doesn't exist.
-	select {
-	case <-tch:
-	case <-pch:
-	}
-	return graph.Target(label)
 }
 
 // PackageByLabel retrieves a package from the graph using the appropriate parts of the given label.
@@ -99,7 +69,25 @@ func (graph *BuildGraph) PackageByLabel(label BuildLabel) *Package {
 
 // Package retrieves a package from the graph by name & subrepo, or nil if it can't be found.
 func (graph *BuildGraph) Package(name, subrepo string) *Package {
-	return graph.packages.Get(packageKey{Name: name, Subrepo: subrepo})
+	pkg, _ := graph.packages.Get(packageKey{Name: name, Subrepo: subrepo})
+	return pkg
+}
+
+// PackageOrWait retrieves a package from the graph, or the error from parsing it if that failed.
+// If it hasn't been parsed yet, it returns a channel that is closed once it has been, plus whether this
+// caller is the first to ask for it.
+func (graph *BuildGraph) PackageOrWait(label BuildLabel) (*Package, <-chan struct{}, bool, error) {
+	return graph.packages.GetOrWait(packageKey{Name: label.PackageName, Subrepo: label.Subrepo})
+}
+
+// SetPackage records the result of parsing a package, releasing anything waiting on it.
+func (graph *BuildGraph) SetPackage(label BuildLabel, pkg *Package, err error) {
+	key := packageKey{Name: label.PackageName, Subrepo: label.Subrepo}
+	if err != nil {
+		graph.packages.SetError(key, err)
+		return
+	}
+	graph.packages.Set(key, pkg)
 }
 
 // PackageOrDie retrieves a package by label, and dies if it can't be found.
@@ -144,31 +132,40 @@ func (graph *BuildGraph) SubrepoOrDie(name string) *Subrepo {
 	return subrepo
 }
 
+// SubrepoOrWait retrieves a subrepo from the graph.
+// If it is not yet available, it returns a channel that can be waited upon.
+func (graph *BuildGraph) SubrepoOrWait(subrepo string) (*Subrepo, <-chan struct{}) {
+	s, wait, _ := graph.subrepos.GetOrWait(subrepo)
+	return s, wait
+}
+
 // AllTargets returns a consistently ordered slice of all the targets in the graph.
-func (graph *BuildGraph) AllTargets() BuildTargets {
+func (graph *BuildGraph) AllTargets() []*BuildTarget {
 	targets := graph.targets.Values()
-	sort.Slice(targets, func(i, j int) bool {
-		return targets[i].Label.Less(targets[j].Label)
-	})
+	slices.SortFunc(targets, compareTargets)
 	return targets
 }
 
-// PackageMap returns a copy of the graph's internal map of name to package.
-func (graph *BuildGraph) PackageMap() map[string]*Package {
-	packages := map[string]*Package{}
-	for _, pkg := range graph.packages.Values() {
-		packages[packageKey{Subrepo: pkg.SubrepoName, Name: pkg.Name}.String()] = pkg
+// AllPackages returns an iterator over all packages in the graph. They are returned in no particular order.
+func (graph *BuildGraph) AllPackages() iter.Seq[*Package] {
+	return func(yield func(*Package) bool) {
+		for pkg, err := range graph.packages.Values() {
+			if err == nil {
+				if !yield(pkg) {
+					break
+				}
+			}
+		}
 	}
-	return packages
 }
 
 // NewGraph constructs and returns a new BuildGraph.
 func NewGraph() *BuildGraph {
 	g := &BuildGraph{
-		targets:               cmap.New[BuildLabel, *BuildTarget](cmap.DefaultShardCount, hashBuildLabel),
-		packages:              cmap.New[packageKey, *Package](cmap.DefaultShardCount, hashPackageKey),
-		subrepos:              cmap.New[string, *Subrepo](cmap.SmallShardCount, cmap.XXHash),
-		subincludeSubincludes: map[BuildLabel]labelSet{},
+		targets:     cmap.New[BuildLabel, *BuildTarget](cmap.DefaultShardCount, HashBuildLabel),
+		packages:    cmap.NewErrMap[packageKey, *Package](cmap.DefaultShardCount, hashPackageKey, nil),
+		subrepos:    cmap.New[string, *Subrepo](cmap.SmallShardCount, cmap.XXHash),
+		subincludes: cmap.New[BuildLabel, []BuildLabel](cmap.DefaultShardCount, HashBuildLabel),
 	}
 	return g
 }
@@ -183,37 +180,53 @@ func (graph *BuildGraph) DependentTargets(from, to BuildLabel) []BuildLabel {
 	return []BuildLabel{to}
 }
 
-// TransitiveSubincludes returns all the subincludes made by a given subinclude
-func (graph *BuildGraph) TransitiveSubincludes(l BuildLabel) []BuildLabel {
-	graph.subincMux.Lock()
-	defer graph.subincMux.Unlock()
-
-	incs := labelSet{}
-	graph.findTransitiveSubincludes(l, incs)
-
-	ls := slices.Collect(maps.Keys(incs))
-	sort.Sort(BuildLabels(ls))
-	return ls
+// AddSubinclude adds an edge from a label to another that it subincludes.
+func (graph *BuildGraph) AddSubinclude(from, included BuildLabel) {
+	graph.subincludes.Update(from, func(before []BuildLabel) []BuildLabel {
+		if !slices.Contains(before, included) {
+			return append(before, included)
+		}
+		return before
+	})
 }
 
-func (graph *BuildGraph) findTransitiveSubincludes(label BuildLabel, includes labelSet) {
-	if includes.contains(label) {
-		return
-	}
-	includes.add(label)
-	for l := range graph.subincludeSubincludes[label] {
-		graph.findTransitiveSubincludes(l, includes)
+// Subincludes returns a sequence of all targets that are subincluded from a target.
+func (graph *BuildGraph) Subincludes(from BuildLabel) iter.Seq[BuildLabel] {
+	return slices.Values(graph.subincludes.Get(from))
+}
+
+// SubincludeNodes returns every label that has had subincludes recorded against it.
+// These are packages as well as build definitions, and include packages that are still in the process of parsing.
+func (graph *BuildGraph) SubincludeNodes() iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		for label := range graph.subincludes.Items() {
+			if !yield(label) {
+				break
+			}
+		}
 	}
 }
 
-func (graph *BuildGraph) RegisterTransitiveSubinclude(from, to BuildLabel) {
-	graph.subincMux.Lock()
-	defer graph.subincMux.Unlock()
-
-	incs, ok := graph.subincludeSubincludes[from]
-	if !ok {
-		incs = labelSet{}
-		graph.subincludeSubincludes[from] = incs
+// AllSubincludes yields every subinclude depended on from the given label, either directly or transitively.
+func (graph *BuildGraph) AllSubincludes(from BuildLabel) iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		seen := map[BuildLabel]struct{}{from: {}}
+		var f func(l BuildLabel) bool
+		f = func(l BuildLabel) bool {
+			for l2 := range graph.Subincludes(l) {
+				if _, present := seen[l2]; present {
+					continue
+				}
+				seen[l2] = struct{}{}
+				if !yield(l2) {
+					return false
+				}
+				if !f(l2) {
+					return false
+				}
+			}
+			return true
+		}
+		f(from)
 	}
-	incs.add(to)
 }

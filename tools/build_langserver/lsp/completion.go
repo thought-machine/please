@@ -109,10 +109,10 @@ func (h *Handler) completeString(doc *doc, s string, line, col int) (*lsp.Comple
 // completeIdent completes an arbitrary identifier
 func (h *Handler) completeIdent(doc *doc, s string, line, col int) (*lsp.CompletionList, error) {
 	list := &lsp.CompletionList{}
-	for name, f := range h.builtins {
-		if strings.HasPrefix(name, s) {
+	for name, builtins := range h.builtins {
+		if strings.HasPrefix(name, s) && len(builtins) > 0 {
 			item := completionItem(name, "", line, col)
-			item.Documentation = f.Stmt.FuncDef.Docstring
+			item.Documentation = builtins[0].Stmt.FuncDef.Docstring
 			item.Kind = lsp.CIKFunction
 			list.Items = append(list.Items, item)
 		}
@@ -159,7 +159,7 @@ func completionItem(label, prefix string, line, col int) lsp.CompletionItem {
 func (h *Handler) buildPackageTree() {
 	root := &pkg{Subpackages: map[string]*pkg{}}
 	all := map[string]*pkg{"": root}
-	for _, p := range h.state.Graph.PackageMap() {
+	for p := range h.state.Graph.AllPackages() {
 		all[p.Name] = &pkg{Package: p}
 	}
 	root = all[""]

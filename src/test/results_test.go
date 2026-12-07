@@ -181,3 +181,17 @@ func TestParseGoFileWithLogging(t *testing.T) {
 	assert.Equal(t, 3, results.Passes())
 	assert.Equal(t, 0, results.Failures())
 }
+
+func TestTestCommandAndEnv(t *testing.T) {
+	state := core.NewBuildState(core.DefaultConfiguration())
+
+	target := core.NewBuildTarget(core.ParseBuildLabel("//src/test:placeholder_test", ""))
+	target.Test = &core.TestFields{
+		Command:         "./my_test_binary __TEST_ARGS__ 2>&1",
+		ArgsPlaceholder: "__TEST_ARGS__",
+	}
+	state.TestArgs = []string{"--flag1", "--flag2"}
+	cmd, _, err := testCommandAndEnv(state, target, 1)
+	assert.NoError(t, err)
+	assert.Equal(t, "./my_test_binary --flag1 --flag2 2>&1", cmd)
+}

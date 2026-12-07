@@ -2,7 +2,8 @@ package query
 
 import (
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,12 +17,14 @@ func Graph(state *core.BuildState, targets []core.BuildLabel) {
 	log.Notice("Generating graph...")
 	g := makeJSONGraph(state, targets)
 
-	encoder := json.NewEncoder(os.Stdout)
-	encoder.SetIndent("", "    ")
-	encoder.SetEscapeHTML(false)
-
+	enc := jsontext.NewEncoder(os.Stdout, json.JoinOptions(
+		jsontext.WithIndent("    "),
+		json.Deterministic(true),           // Sort map keys so the output is stable
+		jsontext.AllowInvalidUTF8(true),    // Paths and commands aren't guaranteed to be valid UTF-8; replace bad bytes with U+FFFD rather than failing.
+		jsontext.AllowDuplicateNames(true), // We construct all the keys ourselves; this saves tracking every name in each object
+	))
 	log.Notice("Encoding...")
-	if err := encoder.Encode(g); err != nil {
+	if err := json.MarshalEncode(enc, g); err != nil {
 		log.Fatalf("Failed to serialise JSON: %s\n", err)
 	}
 	log.Notice("Done")
@@ -95,14 +98,11 @@ func (graph *JSONGraph) Subrepo(name string) *JSONGraph {
 func makeAllPackages(state *core.BuildState) <-chan JSONPackage {
 	ch := make(chan JSONPackage, 100)
 	go func() {
-		packages := state.Graph.PackageMap()
 		var wg sync.WaitGroup
-		wg.Add(len(packages))
-		for _, pkg := range packages {
-			go func(pkg *core.Package) {
+		for pkg := range state.Graph.AllPackages() {
+			wg.Go(func() {
 				ch <- makeJSONPackage(state, pkg)
-				wg.Done()
-			}(pkg)
+			})
 		}
 		wg.Wait()
 		close(ch)
@@ -133,7 +133,11 @@ func addJSONTarget(state *core.BuildState, graph *JSONGraph, label core.BuildLab
 			},
 		}
 	}
-	for _, dep := range target.Dependencies() {
+	deps, unresolved := target.Dependencies(state.Graph)
+	if len(unresolved) > 0 {
+		log.Fatalf("Can't generate graph for %s; dependencies not in build graph: %s", target.Label, unresolved)
+	}
+	for _, dep := range deps {
 		addJSONTarget(state, graph, dep.Label, done)
 	}
 }
@@ -154,10 +158,14 @@ func makeJSONTarget(state *core.BuildState, target *core.BuildTarget) JSONTarget
 	for in := range core.IterSources(state, state.Graph, target, false) {
 		t.Inputs = append(t.Inputs, in)
 	}
-	for _, out := range target.Outputs() {
+	for _, out := range target.Outputs(state.Graph) {
 		t.Outputs = append(t.Outputs, filepath.Join(target.Label.PackageName, out))
 	}
-	for _, dep := range target.Dependencies() {
+	deps, unresolved := target.Dependencies(state.Graph)
+	if len(unresolved) > 0 {
+		log.Fatalf("Can't generate graph for %s; dependencies not in build graph: %s", target.Label, unresolved)
+	}
+	for _, dep := range deps {
 		t.Deps = append(t.Deps, dep.Label.String())
 	}
 	// just use run 1 as this is only used to print the test dir

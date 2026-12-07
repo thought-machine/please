@@ -57,11 +57,11 @@ genrule(
 
 # Plugin versions to pull the docs from
 plugins = {
-    "python": "v1.13.0",
+    "python": "v2.1.3",
     "java": "v0.4.5",
-    "go": "v1.24.0",
-    "cc": "v0.4.0",
-    "shell": "v0.2.0",
+    "go": "v1.33.1",
+    "cc": "v0.7.3",
+    "shell": "v0.2.1",
     "go-proto": "v0.3.0",
     "python-proto": "v0.1.0",
     "proto": "v0.4.0",
@@ -143,6 +143,11 @@ filegroup(
         ":config_html",
         "tachyons-4.12.0.min.css",
         "fonts.css",
+        "fonts/Inter-Light.woff2",
+        "fonts/Inter-Medium.woff2",
+        "fonts/Inter-Regular.woff2",
+        "fonts/Inter-SemiBold.woff2",
+        "fonts/OFL.txt",
         "styles.css",
         "action.js",
         "tabs.js",

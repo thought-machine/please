@@ -139,7 +139,7 @@ func getSubrepoOrDie(name string, target core.BuildLabel) *core.Subrepo {
 	// This is sufficient to get everything we need. The parsing of the build def files happens in getPluginBuildDefs.
 	state.ParsePackageOnly = true
 
-	plz.Run([]core.BuildLabel{target}, nil, state, state.Config, state.TargetArch)
+	plz.Run([]core.BuildLabel{target}, nil, state, &plz.Progress{}, state.TargetArch)
 	return state.Graph.SubrepoOrDie(name)
 }
 
@@ -182,7 +182,7 @@ func formatPluginHelpMessage(message, description, docSite string, options map[s
 	if docSite != "" {
 		message += "\n" + docSite + "\n"
 	}
-	configOptions := ""
+	var configOptionsBuilder strings.Builder
 	for k, v := range options {
 		valueType := v.Type
 		if v.Type == "" {
@@ -210,31 +210,33 @@ func formatPluginHelpMessage(message, description, docSite string, options map[s
 		if def != "" {
 			def = " (" + def + ")"
 		}
-		configOptions += fmt.Sprintf("${BLUE}   %s${RESET} ${GREEN}(%s)${RESET}${WHITE}%s${RESET} %s\n",
+		_, _ = fmt.Fprintf(&configOptionsBuilder, "${BLUE}   %s${RESET} ${GREEN}(%s)${RESET}${WHITE}%s${RESET} %s\n",
 			key,
 			valueType,
 			def,
 			v.Help)
 	}
-	if configOptions != "" {
-		message += "\n${BOLD_YELLOW}This plugin has the following options:${RESET}\n" + configOptions
+	if configOptionsBuilder.Len() != 0 {
+		message += "\n${BOLD_YELLOW}This plugin has the following options:${RESET}\n" + configOptionsBuilder.String()
 	}
 
-	buildDefs := ""
+	var buildDefsBuilder strings.Builder
 	for k, v := range buildRulesMap {
-		buildDefs += fmt.Sprintf("${BLUE}   %v${RESET}", strings.ToLower(k))
-		arglist := "("
+		_, _ = fmt.Fprintf(&buildDefsBuilder, "${BLUE}   %v${RESET}", strings.ToLower(k))
+		var argListBuilder strings.Builder
+		argListBuilder.WriteString("(")
 		for i, arg := range v.FuncDef.Arguments {
+			argListBuilder.WriteString(arg.Name)
 			if i != len(v.FuncDef.Arguments)-1 {
-				arglist += arg.Name + ", "
+				argListBuilder.WriteString(", ")
 			} else {
-				arglist += arg.Name + ")"
+				argListBuilder.WriteString(")")
 			}
 		}
-		buildDefs += fmt.Sprintf("${GREEN}%v${RESET}\n", arglist)
+		_, _ = fmt.Fprintf(&buildDefsBuilder, "${GREEN}%v${RESET}\n", argListBuilder.String())
 	}
-	if buildDefs != "" {
-		message += "\n${BOLD_YELLOW}And provides the following build defs:${RESET}\n" + buildDefs
+	if buildDefsBuilder.Len() != 0 {
+		message += "\n${BOLD_YELLOW}And provides the following build defs:${RESET}\n" + buildDefsBuilder.String()
 	}
 
 	return message
@@ -249,7 +251,7 @@ func getPluginBuildDefs(subrepo *core.Subrepo) map[string]*asp.Statement {
 		dirs = append(dirs, "build_defs")
 	}
 
-	p := asp.NewParser(subrepo.State)
+	p := asp.NewParser(subrepo.State, nil)
 	ret := make(map[string]*asp.Statement)
 	for _, dir := range dirs {
 		fs := subrepo.FS()
@@ -362,8 +364,8 @@ func printMessage(msg string) {
 			return "${BOLD_CYAN}" + strings.ReplaceAll(s, "`", "") + "${RESET}"
 		})
 	}
-	// Replace % to %% when not followed by anything so it doesn't become a replacement.
-	cli.Fprintf(os.Stdout, strings.ReplaceAll(msg, "% ", "%% ")+"\n")
+	// Escape any % so they don't become replacements; the message has no arguments.
+	cli.Fprintf(os.Stdout, strings.ReplaceAll(msg, "%", "%%")+"\n")
 }
 
 const docstringTemplate = `${BLUE}{{ .Name }}${RESET} is

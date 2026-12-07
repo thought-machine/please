@@ -1,18 +1,23 @@
 package asp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"runtime/pprof"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/manifoldco/promptui"
@@ -47,8 +52,8 @@ func registerBuiltins(s *scope) {
 	setNativeCode(s, "zip", zip, varargs)
 	setNativeCode(s, "any", anyFunc)
 	setNativeCode(s, "all", allFunc)
-	setNativeCode(s, "min", min)
-	setNativeCode(s, "max", max)
+	setNativeCode(s, "min", minFunc)
+	setNativeCode(s, "max", maxFunc)
 	setNativeCode(s, "chr", chr)
 	setNativeCode(s, "ord", ord)
 	setNativeCode(s, "len", lenFunc)
@@ -87,6 +92,8 @@ func registerBuiltins(s *scope) {
 		"rpartition":   setNativeCode(s, "rpartition", strRPartition),
 		"startswith":   setNativeCode(s, "startswith", strStartsWith),
 		"endswith":     setNativeCode(s, "endswith", strEndsWith),
+		"ljust":        setNativeCode(s, "ljust", strLJust),
+		"rjust":        setNativeCode(s, "rjust", strRJust),
 		"lstrip":       setNativeCode(s, "lstrip", strLStrip),
 		"rstrip":       setNativeCode(s, "rstrip", strRStrip),
 		"removeprefix": setNativeCode(s, "removeprefix", strRemovePrefix),
@@ -98,6 +105,7 @@ func registerBuiltins(s *scope) {
 		"count":        setNativeCode(s, "count", strCount),
 		"upper":        setNativeCode(s, "upper", strUpper),
 		"lower":        setNativeCode(s, "lower", strLower),
+		"matches":      setNativeCode(s, "matches", strMatches),
 	}
 	s.interpreter.stringMethods["format"].kwargs = true
 	s.interpreter.dictMethods = map[string]*pyFunc{
@@ -120,6 +128,7 @@ func registerBuiltins(s *scope) {
 		setNativeCode(s, "git_commit", execGitCommit)
 		setNativeCode(s, "git_show", execGitShow)
 		setNativeCode(s, "git_state", execGitState)
+		setNativeCode(s, "git_tags", execGitTags)
 	}
 	setLogCode(s, "debug", log.Debug)
 	setLogCode(s, "info", log.Info)
@@ -204,21 +213,11 @@ func buildRule(s *scope, args []pyObject) pyObject {
 	s.Assert(s.pkg.Target(target.Label.Name) == nil, "Duplicate build target in %s: %s", s.pkg.Name, target.Label.Name)
 	populateTarget(s, target, args)
 	s.state.AddTarget(s.pkg, target)
+	s.pkg.Metadata.RegisterTargetStatement(target.Label, s.CurrentBuildStatement())
+
 	if s.Callback {
 		target.AddedPostBuild = true
 	}
-
-	if s.parsingFor != nil && s.parsingFor.label == target.Label {
-		if err := s.state.ActivateTarget(s.pkg, s.parsingFor.label, s.parsingFor.dependent, s.mode); err != nil {
-			s.Error("%v", err)
-		}
-	}
-	if s.state.IsPendingTarget(target.Label) {
-		if err := s.state.ActivateTarget(s.pkg, target.Label, target.Label, s.mode); err != nil {
-			s.Error("%v", err)
-		}
-	}
-
 	return pyString(":" + target.Label.Name)
 }
 
@@ -245,8 +244,8 @@ func pkg(s *scope, args []pyObject) pyObject {
 		s.Assert(configVal != nil, "error calling package(): %s is not a known config value", k)
 
 		// Merge in the existing config for dictionaries
-		if overrides, ok := v.(pyDict); ok {
-			if pluginConfig, ok := configVal.(pyDict); ok {
+		if overrides, ok := asDict(v); ok {
+			if pluginConfig, ok := asDict(configVal); ok {
 				newPluginConfig := pluginConfig.Copy()
 				for pluginKey, override := range overrides {
 					pluginKey = strings.ToUpper(pluginKey)
@@ -301,18 +300,27 @@ func bazelLoad(s *scope, args []pyObject) pyObject {
 		}
 		filename = subrepo.Dir(filename)
 	}
-	s.SetAll(s.interpreter.Subinclude(s, filename, l, false), false)
+	s.SetAllWithOrigin(s.interpreter.Subinclude(s, filename, l, false), false, &l)
 	return None
 }
 
 // WaitForSubincludedTarget drops the interpreter lock and waits for the subincluded target to be built. This is
 // important to keep us from deadlocking all available parser threads (easy to happen if they're all waiting on a
 // single target which now can't start)
-func (s *scope) WaitForSubincludedTarget(l, dependent core.BuildLabel) *core.BuildTarget {
+func (s *scope) WaitForSubincludedTarget(ctx context.Context, l, dependent core.BuildLabel) (*core.BuildTarget, error) {
 	s.interpreter.limiter.Release()
 	defer s.interpreter.limiter.Acquire()
+	return s.interpreter.callbacks.BuildAndDownload(ctx, l, dependent)
+}
 
-	return s.state.WaitForTargetAndEnsureDownload(l, dependent, s.mode.IsPreload())
+// WaitForSubrepo drops the interpreter lock and waits for the given subrepo to be defined. Like
+// WaitForSubincludedTarget this is essential rather than just polite: parsing that package can happen
+// inline on this very goroutine, and it will try to take a parser slot of its own when it does. Holding
+// ours while we wait would deadlock us against ourselves as soon as every slot is held by a thread here.
+func (s *scope) WaitForSubrepo(ctx context.Context, subrepo string, defining, dependent core.BuildLabel) error {
+	s.interpreter.limiter.Release()
+	defer s.interpreter.limiter.Acquire()
+	return s.interpreter.callbacks.EnsureSubrepo(ctx, subrepo, defining, dependent)
 }
 
 // builtinFail raises an immediate error that can't be intercepted.
@@ -325,23 +333,12 @@ func subinclude(s *scope, args []pyObject) pyObject {
 	if s.contextPackage() == nil {
 		s.Error("cannot subinclude from this scope")
 	}
-	var si []string
-	for _, arg := range args {
-		if l, ok := arg.(pyList); ok {
-			for _, e := range l {
-				if l, ok := e.(pyString); ok {
-					si = append(si, string(l))
-				} else {
-					s.Error("cannot subinclude type %s", e.Type())
-				}
-			}
-		} else if l, ok := arg.(pyString); ok {
-			si = append(si, string(l))
-		} else {
-			s.Error("cannot subinclude type %s", arg.Type())
+
+	var labels = make(core.BuildLabels, 0, len(args))
+	for arg, err := range subincludeArgs(args) {
+		if err != nil {
+			s.Error("%s", err.Error())
 		}
-	}
-	for _, arg := range si {
 		label, annotation := core.SplitLabelAnnotation(arg)
 		t := subincludeTarget(s, s.parseLabelInContextPkg(label))
 		s.Assert(s.contextPackage().Label().CanSee(s.state, t), "Target %s isn't visible to be subincluded into %s", t.Label, s.contextPackage().Label())
@@ -355,15 +352,50 @@ func subinclude(s *scope, args []pyObject) pyObject {
 
 		var outs []string
 		if len(annotation) > 0 {
-			outs = t.NamedOutputs(annotation)
+			outs = t.NamedOutputs(s.state.Graph, annotation)
 		} else {
-			outs = t.Outputs()
+			outs = t.Outputs(s.state.Graph)
 		}
 		for _, out := range outs {
-			s.SetAll(s.interpreter.Subinclude(s, filepath.Join(t.OutDir(), out), t.Label, false), false)
+			s.SetAllWithOrigin(s.interpreter.Subinclude(s, filepath.Join(t.OutDir(), out), t.Label, s.Preload), false, &t.Label)
 		}
+		labels = append(labels, t.Label)
+	}
+	s.metadataRegisterSubincludes(labels)
+	if s.pkg != nil {
+		s.pkg.Metadata.RegisterSubincludeStatement(s.CurrentBuildStatement())
 	}
 	return None
+}
+
+// subincludeArgs extracts and validates the arguments from a subinclude() call. Acceptable values
+// are strings and lists of strings.
+func subincludeArgs(args []pyObject) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		for _, arg := range args {
+			if l, ok := arg.(pyList); ok {
+				for _, e := range l {
+					if s, ok := e.(pyString); ok {
+						if !yield(string(s), nil) {
+							return
+						}
+					} else {
+						if !yield("", fmt.Errorf("cannot subinclude type %s", e.Type())) {
+							return
+						}
+					}
+				}
+			} else if s, ok := arg.(pyString); ok {
+				if !yield(string(s), nil) {
+					return
+				}
+			} else {
+				if !yield("", fmt.Errorf("cannot subinclude type %s", arg.Type())) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // subincludeTarget returns the target for a subinclude() call to a label.
@@ -382,14 +414,25 @@ func subincludeTarget(s *scope, l core.BuildLabel) *core.BuildTarget {
 	// By parsing the package first, the subrepo package's subinclude will queue the subrepo target to be built before
 	// we call WaitForSubincludedTarget below avoiding the lockup.
 	subrepoLabel := l.SubrepoLabel(s.state)
-	if l.Subrepo != "" && subrepoLabel.PackageName != pkg.Name && l.Subrepo != pkg.SubrepoName {
+	// Make sure we don't wait on the defining package if we are already the one parsing it
+	parsingDefiningPkg := s.pkg != nil && subrepoLabel.PackageName == s.pkg.Name && subrepoLabel.Subrepo == s.pkg.SubrepoName
+	if l.Subrepo != "" && !parsingDefiningPkg {
 		subrepoPackageLabel := core.BuildLabel{
 			PackageName: subrepoLabel.PackageName,
 			Subrepo:     subrepoLabel.Subrepo,
 			Name:        "all",
 		}
-		s.state.WaitForPackage(subrepoPackageLabel, pkgLabel, s.mode|core.ParseModeForSubinclude)
+		ctx := pprof.WithLabels(s.ctx, pprof.Labels("subinclude "+subrepoPackageLabel.String(), pkgLabel.String()))
+		pprof.SetGoroutineLabels(ctx)
+		defer pprof.SetGoroutineLabels(s.ctx)
+		if err := s.WaitForSubrepo(ctx, l.Subrepo, subrepoPackageLabel, pkgLabel); err != nil {
+			s.Error("Failed to parse subrepo target: %w", err)
+		}
 	}
+
+	ctx := pprof.WithLabels(s.ctx, pprof.Labels("subinclude "+l.String(), pkgLabel.String()))
+	pprof.SetGoroutineLabels(ctx)
+	defer pprof.SetGoroutineLabels(s.ctx)
 
 	// isLocal is true when this subinclude target in the current package being parsed
 	isLocal := s.pkg != nil && l.Subrepo == s.pkg.Label().Subrepo && l.PackageName == s.pkg.Name
@@ -398,20 +441,13 @@ func subincludeTarget(s *scope, l core.BuildLabel) *core.BuildTarget {
 	// but isn't activated, we should activate it otherwise WaitForSubincludedTarget might block. This can happen when
 	// another package also subincludes this target, and queues it first.
 	t := s.state.Graph.Target(l)
-	if t != nil {
-		if t.State() < core.Active {
-			if err := s.state.ActivateTarget(s.pkg, l, pkgLabel, s.mode|core.ParseModeForSubinclude); err != nil {
-				s.Error("Failed to activate subinclude target: %v", err)
-			}
-		}
-	} else if isLocal {
+	if t == nil && isLocal {
 		s.Error("Target :%s is not defined in this package; it has to be defined before the subinclude() call", l.Name)
 	}
-	t = s.WaitForSubincludedTarget(l, pkgLabel)
-	if s.pkg != nil {
-		s.pkg.RegisterSubinclude(l)
-	} else if s.subincludeLabel != nil { // If this is nil, that indicates a preloadedSubinclude
-		s.state.Graph.RegisterTransitiveSubinclude(*s.subincludeLabel, l)
+	s.recordSubinclude(l)
+	t, err := s.WaitForSubincludedTarget(ctx, l, pkgLabel)
+	if err != nil {
+		s.Error("Failed to build subincluded target: %w", err)
 	}
 	return t
 }
@@ -479,11 +515,11 @@ func isType(obj pyObject, name string) bool {
 		return name == "str"
 	case *pyRange:
 		return name == "range"
-	case pyList:
+	case pyList, pyFrozenList:
 		return name == "list"
-	case pyDict:
+	case pyDict, pyFrozenDict:
 		return name == "dict"
-	case *pyConfig:
+	case *pyConfig, *pyFrozenConfig:
 		return name == "config"
 	case *pyFunc:
 		return name == "callable"
@@ -538,6 +574,35 @@ func strEndsWith(s *scope, args []pyObject) pyObject {
 	self := args[0].(pyString)
 	x := args[1].(pyString)
 	return newPyBool(strings.HasSuffix(string(self), string(x)))
+}
+
+func strLJust(s *scope, args []pyObject) pyObject {
+	return strJust(s, args, true)
+}
+
+func strRJust(s *scope, args []pyObject) pyObject {
+	return strJust(s, args, false)
+}
+
+func strJust(s *scope, args []pyObject, left bool) pyObject {
+	self := string(args[0].(pyString))
+	width := int(args[1].(pyInt))
+	fillchar := string(args[2].(pyString))
+
+	// utf8.RuneCountInString rather than objLen, because objLen returns the length of a string in
+	// bytes rather than characters:
+	s.Assert(utf8.RuneCountInString(fillchar) == 1, "fillchar must be exactly one character long")
+
+	count := width - utf8.RuneCountInString(self)
+	// strings.Repeat's second operand must be non-negative, otherwise it panics. In that case, no
+	// changes need to be made to the input string anyway, so just return a copy of it.
+	if count <= 0 {
+		return pyString(self)
+	}
+	if left {
+		return pyString(self + strings.Repeat(fillchar, count))
+	}
+	return pyString(strings.Repeat(fillchar, count) + self)
 }
 
 func strLStrip(s *scope, args []pyObject) pyObject {
@@ -645,6 +710,20 @@ func strLower(s *scope, args []pyObject) pyObject {
 	return pyString(strings.ToLower(self))
 }
 
+func strMatches(s *scope, args []pyObject) pyObject {
+	self := string(args[0].(pyString))
+	pattern := string(args[1].(pyString))
+	compiledRegex := s.interpreter.regexCache.Get(pattern)
+	if compiledRegex == nil {
+		compiled, err := regexp.Compile(pattern)
+		s.Assert(err == nil, "%s", err)
+		// We don't need to check if another task inserted the regex first, as it will be an identical result.
+		s.interpreter.regexCache.Add(pattern, compiled)
+		compiledRegex = compiled
+	}
+	return newPyBool(compiledRegex.MatchString(self))
+}
+
 func boolType(s *scope, args []pyObject) pyObject {
 	return newPyBool(args[0].IsTruthy())
 }
@@ -678,8 +757,9 @@ func glob(s *scope, args []pyObject) pyObject {
 	if !allowEmpty && len(glob) == 0 {
 		// Strip build file name from exclude list for error message
 		exclude = exclude[:len(exclude)-len(s.state.Config.Parse.BuildFileName)]
-		log.Fatalf("glob(include=%s, exclude=%s) in %s returned no files. If this is intended, set allow_empty=True on the glob.", include, exclude, s.pkg.Filename)
+		s.Error("glob(include=%s, exclude=%s) in %s returned no files. If this is intended, set allow_empty=True on the glob.", include, exclude, s.pkg.Filename)
 	}
+	s.metadataRegisterFiles(s.pkg.Name, glob)
 
 	return fromStringList(glob)
 }
@@ -865,14 +945,14 @@ func mapFunc(s *scope, args []pyObject) pyObject {
 	s.Assert(isFunc, "Argument mapper must be callable, not %s", args[0].Type())
 	s.Assert(isList, "Argument seq must be a list, not %s", args[1].Type())
 
-	var ret pyList
-	for _, li := range l {
+	ret := make(pyList, len(l))
+	for i, li := range l {
 		c := &Call{
 			Arguments: []CallArgument{{
 				Value: Expression{optimised: &optimisedExpression{Constant: li}},
 			}},
 		}
-		ret = append(ret, mapper.Call(s, c))
+		ret[i] = mapper.Call(s, c)
 	}
 	return ret
 }
@@ -1030,11 +1110,11 @@ func allFunc(s *scope, args []pyObject) pyObject {
 	return True
 }
 
-func min(s *scope, args []pyObject) pyObject {
+func minFunc(s *scope, args []pyObject) pyObject {
 	return extreme(s, args, LessThan)
 }
 
-func max(s *scope, args []pyObject) pyObject {
+func maxFunc(s *scope, args []pyObject) pyObject {
 	return extreme(s, args, GreaterThan)
 }
 
@@ -1093,13 +1173,20 @@ func getLabels(s *scope, args []pyObject) pyObject {
 	name := string(args[0].(pyString))
 	prefix := string(args[1].(pyString))
 	all := args[2].IsTruthy()
-	transitive := args[3].IsTruthy()
+	transitive := args[3]
+	maxDepth := int(args[4].(pyInt))
+	if transitiveBool, ok := transitive.(pyBool); ok {
+		s.Assert(maxDepth == -1, "get_labels: only one of transitive and maxdepth may be specified, not both")
+		if !transitiveBool.IsTruthy() {
+			maxDepth = 0
+		}
+	}
 	if core.LooksLikeABuildLabel(name) {
 		label := core.ParseBuildLabel(name, s.pkg.Name)
-		return getLabelsInternal(s.state.Graph.TargetOrDie(label), prefix, core.Built, all, transitive)
+		return getLabelsInternal(s.state.Graph, s.state.Graph.TargetOrDie(label), prefix, core.Built, all, maxDepth)
 	}
 	target := getTargetPost(s, name)
-	return getLabelsInternal(target, prefix, core.Building, all, transitive)
+	return getLabelsInternal(s.state.Graph, target, prefix, core.Building, all, maxDepth)
 }
 
 // addLabel adds a set of labels to the named rule
@@ -1119,35 +1206,40 @@ func addLabel(s *scope, args []pyObject) pyObject {
 	return None
 }
 
-func getLabelsInternal(target *core.BuildTarget, prefix string, minState core.BuildTargetState, all, transitive bool) pyObject {
+func getLabelsInternal(graph *core.BuildGraph, target *core.BuildTarget, prefix string, minState core.BuildTargetState, all bool, maxDepth int) pyObject {
 	if target.State() < minState {
 		log.Fatalf("get_labels called on a target that is not yet built: %s", target.Label)
 	}
-	if all && !transitive {
-		log.Fatalf("get_labels can't be called with all set to true when transitive is set to False")
+	if all && maxDepth != -1 {
+		log.Fatalf("get_labels: if all is True, transitive must be True or maxdepth must be -1")
 	}
 	labels := map[string]bool{}
 	done := map[*core.BuildTarget]bool{}
-	var getLabels func(*core.BuildTarget)
-	getLabels = func(t *core.BuildTarget) {
+	var getLabels func(*core.BuildTarget, int)
+	getLabels = func(t *core.BuildTarget, depth int) {
 		for _, label := range t.Labels {
 			if strings.HasPrefix(label, prefix) {
 				labels[strings.TrimSpace(strings.TrimPrefix(label, prefix))] = true
 			}
 		}
-		if !transitive {
+		done[t] = true
+		if depth == 0 {
 			return
 		}
-		done[t] = true
 		if !t.OutputIsComplete || t == target || all {
-			for _, dep := range t.Dependencies() {
+			deps, unresolved := t.Dependencies(graph)
+			if len(unresolved) > 0 {
+				// Shouldn't happen; by the time this is callable the target's dependencies are built.
+				log.Fatalf("get_labels called on %s, but its dependencies aren't in the build graph: %s", t.Label, unresolved)
+			}
+			for _, dep := range deps {
 				if !done[dep] {
-					getLabels(dep)
+					getLabels(dep, max(depth-1, -1))
 				}
 			}
 		}
 	}
-	getLabels(target)
+	getLabels(target, maxDepth)
 	ret := make([]string, len(labels))
 	i := 0
 	for label := range labels {
@@ -1176,31 +1268,10 @@ func addDep(s *scope, args []pyObject) pyObject {
 	target := getTargetPost(s, string(args[0].(pyString)))
 	dep := s.parseLabelInPackage(string(args[1].(pyString)), s.pkg)
 	exported := args[2].IsTruthy()
-	target.AddMaybeExportedDependency(dep, exported, false, false)
-	// Queue this dependency if it'll be needed.
-	if target.State() > core.Inactive {
-		err := s.state.QueueTarget(dep, target.Label, false, core.ParseModeNormal)
-		s.Assert(err == nil, "%s", err)
-	}
+	runtime := args[3].IsTruthy()
+	target.AddMaybeExportedDependency(dep, exported, false, false, runtime)
+	target.ModifiedByCallback = true
 	return None
-}
-
-func addDatumToTargetAndMaybeQueue(s *scope, target *core.BuildTarget, datum core.BuildInput, systemAllowed, tool bool) {
-	target.AddDatum(datum)
-	// Queue this dependency if it'll be needed.
-	if l, ok := datum.Label(); ok && target.State() > core.Inactive {
-		err := s.state.QueueTarget(l, target.Label, false, core.ParseModeNormal)
-		s.Assert(err == nil, "%s", err)
-	}
-}
-
-func addNamedDatumToTargetAndMaybeQueue(s *scope, name string, target *core.BuildTarget, datum core.BuildInput, systemAllowed, tool bool) {
-	target.AddNamedDatum(name, datum)
-	// Queue this dependency if it'll be needed.
-	if l, ok := datum.Label(); ok && target.State() > core.Inactive {
-		err := s.state.QueueTarget(l, target.Label, false, core.ParseModeNormal)
-		s.Assert(err == nil, "%s", err)
-	}
 }
 
 // Add runtime dependencies to target
@@ -1217,25 +1288,26 @@ func addData(s *scope, args []pyObject) pyObject {
 	// add_data() builtin can take a string, list, or dict
 	if isType(datum, "str") {
 		if bi := parseBuildInput(s, datum, string(label.(pyString)), systemAllowed, tool); bi != nil {
-			addDatumToTargetAndMaybeQueue(s, target, bi, systemAllowed, tool)
+			target.AddDatum(bi)
 		}
 	} else if isType(datum, "list") {
 		for _, str := range datum.(pyList) {
 			if bi := parseBuildInput(s, str, string(label.(pyString)), systemAllowed, tool); bi != nil {
-				addDatumToTargetAndMaybeQueue(s, target, bi, systemAllowed, tool)
+				target.AddDatum(bi)
 			}
 		}
 	} else if isType(datum, "dict") {
 		for name, v := range datum.(pyDict) {
 			for _, str := range v.(pyList) {
 				if bi := parseBuildInput(s, str, string(label.(pyString)), systemAllowed, tool); bi != nil {
-					addNamedDatumToTargetAndMaybeQueue(s, name, target, bi, systemAllowed, tool)
+					target.AddNamedDatum(name, bi)
 				}
 			}
 		}
 	} else {
-		log.Fatal("Unrecognised data type passed to add_data")
+		s.Error("Unrecognised data type passed to add_data")
 	}
+	target.ModifiedByCallback = true
 	return None
 }
 
@@ -1267,7 +1339,7 @@ func getOuts(s *scope, args []pyObject) pyObject {
 		target = getTargetPost(s, name)
 	}
 
-	outs := target.Outputs()
+	outs := target.Outputs(s.state.Graph)
 	ret := make(pyList, len(outs))
 	for i, out := range outs {
 		ret[i] = pyString(out)
@@ -1441,8 +1513,8 @@ func subrepo(s *scope, args []pyObject) pyObject {
 		// N.B. The target must be already registered on this package.
 		target = s.pkg.TargetOrDie(s.parseLabelInPackage(dep, s.pkg).Name)
 		root = target.Label.Name
-		if len(target.Outputs()) == 1 {
-			root = target.Outputs()[0]
+		if outputs := target.Outputs(s.state.Graph); len(outputs) == 1 {
+			root = outputs[0]
 		}
 		if target.Local || s.state.RemoteClient == nil {
 			root = filepath.Join(target.OutDir(), root)

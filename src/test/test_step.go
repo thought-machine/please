@@ -80,6 +80,9 @@ func test(state *core.BuildState, label core.BuildLabel, target *core.BuildTarge
 		results.Package = strings.ReplaceAll(target.Label.PackageName, "/", ".")
 		results.Name = target.Label.Name
 		results.Cached = true
+		if !keepSuccessOutput(state) {
+			results.DiscardSuccessOutput()
+		}
 		if err != nil {
 			log.Warningf("Failed to parse cached test file (for %v), Rerunning test. %w", target.Label, err)
 			state.Cache.Clean(target)
@@ -94,27 +97,14 @@ func test(state *core.BuildState, label core.BuildLabel, target *core.BuildTarge
 		return &results
 	}
 
-	moveAndCacheOutputFiles := func(results *core.TestSuite, coverage *core.TestCoverage) bool {
-		// Never cache test results when given arguments; the results may be incomplete.
-		if len(state.TestArgs) > 0 {
-			log.Debug("Not caching results for %s, we passed it arguments", label)
-			return true
-		}
-		// Never cache test results if there were failures (usually flaky tests).
-		if results.Failures() > 0 {
-			log.Debug("Not caching results for %s, test had failures", label)
-			return true
-		}
-		outs := []string{filepath.Base(target.TestResultsFile())}
-		if err := moveOutputFile(state, hash, outputFile, target.TestResultsFile(), dummyOutput); err != nil {
-			state.LogTestResult(target, run, core.TargetTestFailed, results, coverage, err, "Failed to move test output file")
-			return false
-		}
+	// This moves all files OTHER THAN the result file to the plz-out/bin dir.
+	moveOutputFiles := func(results *core.TestSuite, coverage *core.TestCoverage) []string {
+		outs := []string{}
 
 		if needCoverage || core.PathExists(coverageFile) {
 			if err := moveOutputFile(state, hash, coverageFile, target.CoverageFile(), dummyCoverage); err != nil {
 				state.LogTestResult(target, run, core.TargetTestFailed, results, coverage, err, "Failed to move test coverage file")
-				return false
+				return nil
 			}
 			outs = append(outs, filepath.Base(target.CoverageFile()))
 		}
@@ -123,12 +113,33 @@ func test(state *core.BuildState, label core.BuildLabel, target *core.BuildTarge
 			outFile := filepath.Join(target.OutDir(), output)
 			if err := moveOutputFile(state, hash, tmpFile, outFile, ""); err != nil {
 				state.LogTestResult(target, run, core.TargetTestFailed, results, coverage, err, "Failed to move test output file")
-				return false
+				return nil
 			}
 			outs = append(outs, output)
 		}
+		return outs
+	}
+
+	cacheOutputFiles := func(results *core.TestSuite, coverage *core.TestCoverage, outs []string) bool {
+		// Never cache test results when given arguments; the results may be incomplete.
+		if len(state.TestArgs) > 0 {
+			log.Debug("Not caching results for %s, we passed it arguments", label)
+			return false
+		}
+		// Never cache test results if there were failures (usually flaky tests).
+		if results.Failures() > 0 {
+			log.Debug("Not caching results for %s, test had failures", label)
+			return false
+		}
+
+		// The test result file is moved here rather than in moveOutputFiles because it is
+		// effectively a cache of the test result.
+		if err := moveOutputFile(state, hash, outputFile, target.TestResultsFile(), dummyOutput); err != nil {
+			state.LogTestResult(target, run, core.TargetTestFailed, results, coverage, err, "Failed to move test output file")
+			return false
+		}
 		if state.Cache != nil && !runRemotely {
-			state.Cache.Store(target, hash, outs)
+			state.Cache.Store(target, hash, append(outs, filepath.Base(target.TestResultsFile())))
 		}
 		return true
 	}
@@ -161,7 +172,11 @@ func test(state *core.BuildState, label core.BuildLabel, target *core.BuildTarge
 
 	// Wait if another process is currently testing this target
 	state.LogTestRunning(target, run, core.TargetTesting, "Acquiring target lock...")
-	file := core.AcquireExclusiveFileLock(target.TestLockFile(run))
+	file, err := core.AcquireExclusiveFileLock(target.TestLockFile(run))
+	if err != nil {
+		state.LogBuildError(label, core.TargetTestFailed, err, "Failed to acquire target lock")
+		return
+	}
 	defer core.ReleaseFileLock(file)
 	state.LogTestRunning(target, run, core.TargetTesting, "Testing...")
 
@@ -187,24 +202,26 @@ func test(state *core.BuildState, label core.BuildLabel, target *core.BuildTarge
 	if state.NumTestRuns == 1 {
 		var results core.TestSuite
 		results, coverage = doFlakeRun(state, target, run, runRemotely)
-		target.AddTestResults(results)
+		addTestResults(state, target, results)
+
+		outs := moveOutputFiles(target.Test.Results, coverage)
 
 		if target.Test.Results.TestCases.AllSucceeded() {
 			// Success, store in cache
-			moveAndCacheOutputFiles(target.Test.Results, coverage)
+			cacheOutputFiles(target.Test.Results, coverage, outs)
 		}
 	} else if state.TestSequentially {
 		for run := 1; run <= int(state.NumTestRuns); run++ {
 			state.LogTestRunning(target, run, core.TargetTesting, "Testing...")
 			var results core.TestSuite
 			results, coverage = doTest(state, target, runRemotely, 1) // Sequential tests re-use run 1's test dir
-			target.AddTestResults(results)
+			addTestResults(state, target, results)
 		}
 	} else {
 		state.LogTestRunning(target, run, core.TargetTesting, "Testing...")
 		var results core.TestSuite
 		results, coverage = doTest(state, target, runRemotely, run)
-		target.AddTestResults(results)
+		addTestResults(state, target, results)
 	}
 
 	logTargetResults(state, target, coverage, run)
@@ -228,6 +245,19 @@ func retrieveFromCache(state *core.BuildState, target *core.BuildTarget, hash []
 		return true // got from cache
 	}
 	return false
+}
+
+// keepSuccessOutput returns true if we need to retain the output of successful tests.
+func keepSuccessOutput(state *core.BuildState) bool {
+	return state.ShowTestOutput || state.Config.Test.StoreTestOutputOnSuccess
+}
+
+// addTestResults adds a set of results to the target, discarding any output that won't be needed later.
+func addTestResults(state *core.BuildState, target *core.BuildTarget, results core.TestSuite) {
+	if !keepSuccessOutput(state) {
+		results.DiscardSuccessOutput()
+	}
+	target.AddTestResults(results)
 }
 
 // doFlakeRun runs a test repeatably until it succeeds or exceeds the max number of flakes for the test
@@ -341,11 +371,8 @@ func pluralise(word string, quantity int) string {
 
 // testCommandAndEnv returns the test command & environment for a target.
 func testCommandAndEnv(state *core.BuildState, target *core.BuildTarget, run int) (string, core.BuildEnv, error) {
-	replacedCmd, err := core.ReplaceTestSequences(state, target, target.GetTestCommand(state))
+	replacedCmd, err := core.TestCommand(state, target)
 	env := core.TestEnvironment(state, target, filepath.Join(core.RepoRoot, target.TestDir(run)), run)
-	if len(state.TestArgs) > 0 {
-		replacedCmd += " " + strings.Join(state.TestArgs, " ")
-	}
 	return replacedCmd, env, err
 }
 
@@ -441,7 +468,7 @@ func parseTestOutput(stdout string, stderr string, runError error, duration time
 					Name: target.Test.Results.Name,
 					Executions: []core.TestExecution{
 						{
-							Duration: &duration,
+							Duration: duration,
 							Stdout:   stdout,
 							Stderr:   stderr,
 							Error: &core.TestResultFailure{
@@ -467,7 +494,7 @@ func parseTestOutput(stdout string, stderr string, runError error, duration time
 							Name: target.Test.Results.Name,
 							Executions: []core.TestExecution{
 								{
-									Duration: &duration,
+									Duration: duration,
 									Stdout:   stdout,
 									Stderr:   stderr,
 								},
@@ -573,6 +600,9 @@ func runtimeHash(state *core.BuildState, target *core.BuildTarget, runRemotely b
 	}
 	if target.Local {
 		// If the test is marked to run locally, download the inputs as we need these to calculate the runtime hash.
+		if state.RemoteClient != nil {
+			state.LogTestRunning(target, run, core.TargetTesting, "Downloading inputs...")
+		}
 		if err := state.DownloadInputsIfNeeded(target, true); err != nil {
 			return nil, err
 		}

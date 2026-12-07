@@ -1,4 +1,4 @@
-GO_CI_LINT_VERSION = "1.61.0"
+GO_CI_LINT_VERSION = "2.15.0"
 
 remote_file(
     name = "golangci-lint",
@@ -13,7 +13,7 @@ remote_file(
     ),
 )
 
-PUKU_VERSION = "1.14.0"
+PUKU_VERSION = "1.17.1"
 
 remote_file(
     name = "puku",

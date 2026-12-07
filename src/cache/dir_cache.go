@@ -5,17 +5,21 @@ package cache
 import (
 	"archive/tar"
 	"bufio"
+	"cmp"
 	"compress/gzip"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"io"
+	iofs "io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	"github.com/djherbis/atime"
 	"github.com/dustin/go-humanize"
 
 	"github.com/thought-machine/please/src/clean"
@@ -34,6 +38,13 @@ type dirCache struct {
 
 func (cache *dirCache) Store(target *core.BuildTarget, key []byte, files []string) {
 	cacheDir := cache.getPath(target, key, "")
+	lockFile, err := lockEntry(cacheDir, syscall.LOCK_EX)
+	if err != nil {
+		log.Warning("Failed to acquire cache lock for %s, will not store", target)
+		return
+	}
+	defer core.ReleaseFileLock(lockFile)
+
 	tmpDir := cache.getFullPath(target, key, "", "=")
 	cache.markDir(cacheDir, 0)
 	if err := fs.RemoveAll(cacheDir); err != nil {
@@ -41,7 +52,7 @@ func (cache *dirCache) Store(target *core.BuildTarget, key []byte, files []strin
 		return
 	}
 	cache.storeFiles(target, key, "", cacheDir, tmpDir, files, true)
-	if err := os.Rename(tmpDir, cacheDir); err != nil && !os.IsNotExist(err) {
+	if err := os.Rename(tmpDir, cacheDir); err != nil && !errors.Is(err, iofs.ErrExist) {
 		log.Warning("Failed to create cache directory %s: %s", cacheDir, err)
 	}
 }
@@ -173,11 +184,17 @@ func (cache *dirCache) storeFile(target *core.BuildTarget, out, cacheDir string)
 	}
 	// TODO(peterebden): This is a little inefficient, it would be better to track the size in
 	//                   RecursiveCopy rather than walking again.
-	size, _ := findSize(cachedFile)
-	return size
+	return unsharedSize(cachedFile)
 }
 
 func (cache *dirCache) Retrieve(target *core.BuildTarget, key []byte, outs []string) bool {
+	lockFile, err := lockEntry(cache.getPath(target, key, ""), syscall.LOCK_SH)
+	if err != nil {
+		log.Warning("Failed to acquire cache lock for %s, will not retrieve", target)
+		return false
+	}
+	defer core.ReleaseFileLock(lockFile)
+
 	return cache.retrieve(target, key, "", outs)
 }
 
@@ -194,11 +211,15 @@ func (cache *dirCache) retrieve(target *core.BuildTarget, key []byte, suffix str
 }
 
 func (cache *dirCache) retrieveFiles(target *core.BuildTarget, cacheDir string, outs []string) (bool, error) {
-	if !core.PathExists(cacheDir) {
+	info, err := os.Stat(cacheDir)
+	if os.IsNotExist(err) {
 		log.Debug("%s: %s doesn't exist in dir cache", target.Label, cacheDir)
 		return false, nil
+	} else if err != nil {
+		return false, err
 	}
 	cache.markDir(cacheDir, 0)
+	cache.touch(cacheDir, info)
 	if len(outs) == 0 {
 		return true, nil
 	}
@@ -358,107 +379,392 @@ func newDirCache(config *core.Configuration) *dirCache {
 	}
 	// Start the cache-cleaning goroutine.
 	if config.Cache.DirClean {
-		go cache.clean(uint64(config.Cache.DirCacheHighWaterMark), uint64(config.Cache.DirCacheLowWaterMark))
+		go func() {
+			total, free, err := diskSpace(cache.Dir)
+			if err != nil {
+				log.Warning("Failed to determine free space for dir cache: %s", err)
+				// Safe to carry on, we handle this in the policy below (although it is also very unlikely to happen)
+			}
+			cache.cleanIfNeeded(newCleanPolicy(config, total, err == nil), free)
+		}()
 	}
 	return cache
 }
 
-// Period of time in seconds between which two artifacts are considered to have the same atime.
-const accessTimeGracePeriod = 600 // Ten minutes
+// cleanLockFile is a file in the cache directory that's locked while it's being cleaned.
+const cleanLockFile = ".clean.lock"
 
-// A cacheEntry represents a single file entry in the cache.
-type cacheEntry struct {
-	Path  string
-	Size  uint64
-	Atime int64
+// cleanTimestampFile is a file in the cache directory whose modification time records when it was last cleaned.
+const cleanTimestampFile = ".last_clean"
+
+// cleanInterval is the minimum time between cleaning the cache, unless the disk is too full.
+const cleanInterval = 24 * time.Hour
+
+// cleanIfNeeded cleans the cache, unless it's been cleaned recently enough or another process is already doing so.
+// Returns true if it cleaned.
+func (cache *dirCache) cleanIfNeeded(policy cleanPolicy, freeSpace uint64) bool {
+	lockFile := tryLock(filepath.Join(cache.Dir, cleanLockFile), os.O_CREATE)
+	if lockFile == nil {
+		log.Debug("Not cleaning dir cache, another process is already doing so")
+		return false
+	}
+	defer core.ReleaseFileLock(lockFile)
+	timestampFile := filepath.Join(cache.Dir, cleanTimestampFile)
+	if info, err := os.Stat(timestampFile); err == nil && time.Since(info.ModTime()) < cleanInterval && freeSpace >= policy.MinFreeSpace {
+		log.Debug("Not cleaning dir cache, it was last cleaned %s", humanize.Time(info.ModTime()))
+		return false
+	}
+	cache.clean(policy, freeSpace)
+	now := time.Now()
+	if err := os.WriteFile(timestampFile, []byte(now.Format(time.StampMicro)), 0644); err != nil {
+		log.Warning("Failed to record when the dir cache was cleaned: %s", err)
+	} else if err := os.Chtimes(timestampFile, now, now); err != nil {
+		log.Warning("Failed to record when the dir cache was cleaned: %s", err)
+	}
+	return true
 }
 
-func findSize(path string) (uint64, error) {
-	var totalSize uint64
+// A cleanPolicy describes which entries get evicted when cleaning the cache.
+type cleanPolicy struct {
+	MaxAge        time.Duration // Entries unused for longer than this are always evicted.
+	HighWaterMark uint64        // Entries are evicted when their total size is over this...
+	LowWaterMark  uint64        // ...until it is under this.
+	MinFreeSpace  uint64        // Entries are evicted while the free space on the filesystem is under this.
+}
+
+// defaultHighWaterMark is used when the high water mark is a percentage but we can't tell how big the filesystem is.
+const defaultHighWaterMark = 10 * humanize.GiByte
+
+// defaultMinFreeSpace is the minimum free space to maintain if it isn't explicitly configured.
+// The default is the larger of this and defaultMinFreeSpacePercent of the filesystem.
+const defaultMinFreeSpace = 5 * humanize.GByte
+const defaultMinFreeSpacePercent = 5
+
+// newCleanPolicy returns the cleaning policy from the given config, for a filesystem of the given total size.
+// If haveTotal is false, the size of the filesystem is unknown.
+func newCleanPolicy(config *core.Configuration, total uint64, haveTotal bool) cleanPolicy {
+	policy := cleanPolicy{
+		MaxAge:        time.Duration(config.Cache.DirCacheMaxAge),
+		HighWaterMark: config.Cache.DirCacheHighWaterMark.Of(total),
+		LowWaterMark:  uint64(config.Cache.DirCacheLowWaterMark),
+	}
+	if !haveTotal {
+		if config.Cache.DirCacheHighWaterMark.IsPercent {
+			policy.HighWaterMark = defaultHighWaterMark
+		}
+		// We can't check free space either, so there's no point setting a minimum for it.
+	} else if config.Cache.DirCacheMinFreeSpace.IsSet {
+		policy.MinFreeSpace = config.Cache.DirCacheMinFreeSpace.Of(total)
+	} else {
+		policy.MinFreeSpace = max(defaultMinFreeSpace, total*defaultMinFreeSpacePercent/100)
+	}
+	if policy.LowWaterMark == 0 || policy.LowWaterMark > policy.HighWaterMark {
+		policy.LowWaterMark = policy.HighWaterMark / 10 * 8
+	}
+	return policy
+}
+
+// diskSpace returns the total size of, and the space available on, the filesystem containing the given path.
+func diskSpace(path string) (total, free uint64, err error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, 0, err
+	}
+	// The types of these fields vary between platforms, so the conversions are needed on some of them.
+	return uint64(st.Blocks) * uint64(st.Bsize), uint64(st.Bavail) * uint64(st.Bsize), nil //nolint:unconvert
+}
+
+// Period of time in seconds between which two artifacts are considered to have been used at the same time.
+const accessTimeGracePeriod = 600 // Ten minutes
+
+// touchInterval is the minimum time between updates of an entry's modification time when it's retrieved.
+// Updating it on every retrieval would cause a lot of unnecessary writes.
+const touchInterval = time.Hour
+
+// A cacheEntry represents a single entry in the cache (i.e. one stored target).
+type cacheEntry struct {
+	Path  string
+	Size  uint64 // Total size of the files in this entry that are not linked from outside the cache
+	Mtime int64
+	Files []fileID
+}
+
+// A fileID identifies a file on disk independently of the path(s) it's linked at.
+type fileID struct {
+	Dev, Ino uint64
+}
+
+// A cacheFile is a single file in the cache, which may be linked into multiple entries
+// and also from outside the cache (typically into plz-out, when it's stored or retrieved).
+type cacheFile struct {
+	Size     uint64
+	Links    uint64 // Total number of hard links to this file
+	Refs     uint64 // Number of those links that are inside the cache
+	Unshared bool   // True if this file is only linked from inside the cache.
+}
+
+// fileInfo returns the identifier and number of hard links for a file.
+func fileInfo(info os.FileInfo) (fileID, uint64) {
+	st := info.Sys().(*syscall.Stat_t)
+	// The types of these fields vary between platforms, so the conversions are needed on some of them.
+	return fileID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}, uint64(st.Nlink) //nolint:unconvert
+}
+
+// unsharedSize returns the total size of the files under the given path that are not hard linked from anywhere else.
+func unsharedSize(path string) uint64 {
+	var size uint64
+	filepath.Walk(path, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			if _, links := fileInfo(info); links <= 1 {
+				size += uint64(info.Size())
+			}
+		}
+		return nil
+	})
+	return size
+}
+
+// readEntry reads a single entry in the cache, recording all the files in it.
+func readEntry(path string, files map[fileID]*cacheFile) (*cacheEntry, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	entry := &cacheEntry{Path: path, Mtime: info.ModTime().Unix()}
 	if err := filepath.Walk(path, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
+		} else if info.IsDir() {
+			return nil
 		}
-		totalSize += uint64(info.Size())
+		id, links := fileInfo(info)
+		if _, present := files[id]; !present {
+			files[id] = &cacheFile{Size: uint64(info.Size()), Links: links}
+		}
+		files[id].Refs++
+		entry.Files = append(entry.Files, id)
 		return nil
 	}); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return totalSize, nil
+	return entry, nil
 }
 
 // clean runs background cleaning of this cache until the process exits.
+// freeSpace is the space currently available on the filesystem holding the cache.
 // Returns the total size of the cache after it's finished.
-func (cache *dirCache) clean(highWaterMark, lowWaterMark uint64) uint64 {
-	entries := []cacheEntry{}
+// Sizes only count files that are not hard linked from outside the cache; those are typically also in someone's
+// plz-out, and so removing them would not free any space (and would make it less likely for that file to be shared
+// with the next repo that builds it).
+func (cache *dirCache) clean(policy cleanPolicy, freeSpace uint64) uint64 {
+	entries := []*cacheEntry{}
+	files := map[fileID]*cacheFile{}
+	seen := map[string]bool{} // All entries that we found
+	lockFiles := []string{}   // Paths of the entries for all lock files that we found
 	var totalSize uint64
 	if err := fs.Walk(cache.Dir, func(path string, isDir bool) error {
-		name := filepath.Base(path)
-		if cache.shouldClean(name, isDir) {
-			if size, marked := cache.isMarked(path); marked {
-				totalSize += size
-				if !cache.Compress {
-					return filepath.SkipDir // Already handled
-				}
-				return nil // Need to keep walking if we are dealing with compressed files
-			}
-			size, err := findSize(path)
-			if err != nil {
-				return err
-			}
-			info, err := os.Stat(path)
-			if err != nil {
-				return err
-			}
-			entries = append(entries, cacheEntry{
-				Path:  path,
-				Size:  size,
-				Atime: atime.Get(info).Unix(),
-			})
-			totalSize += size
-			if !cache.Compress {
-				return filepath.SkipDir
-			}
+		if entry, ok := strings.CutSuffix(path, ".lock"); ok && !isDir && cache.shouldClean(filepath.Base(entry), !cache.Compress) {
+			lockFiles = append(lockFiles, entry)
+			return nil
+		} else if !cache.shouldClean(filepath.Base(path), isDir) {
+			return nil // nothing particularly to do for other entries
 		}
-		return nil // nothing particularly to do for other entries
+		seen[path] = true
+		if size, marked := cache.isMarked(path); marked {
+			totalSize += size
+		} else if entry, err := readEntry(path, files); err != nil {
+			// This can happen if another process is cleaning concurrently; it's not fatal to us.
+			log.Warning("Failed to read cache entry %s: %s", path, err)
+		} else {
+			entries = append(entries, entry)
+		}
+		if !cache.Compress {
+			return filepath.SkipDir // Already handled
+		}
+		return nil // Need to keep walking if we are dealing with compressed files
 	}); err != nil {
 		log.Error("error walking cache directory: %s\n", err)
 		return totalSize
 	}
+	for _, f := range files {
+		if f.Unshared = f.Links <= f.Refs; f.Unshared {
+			totalSize += f.Size
+		}
+	}
+	// Entries with no unshared files would free nothing if removed, so are never candidates for cleaning.
+	candidates := entries[:0]
+	for _, entry := range entries {
+		for _, id := range entry.Files {
+			if f := files[id]; f.Unshared {
+				entry.Size += f.Size
+			}
+		}
+		if entry.Size > 0 {
+			candidates = append(candidates, entry)
+		}
+	}
 	log.Info("Total cache size: %s", humanize.Bytes(totalSize))
-	if totalSize < highWaterMark {
-		return totalSize // Nothing to do, cache is small enough.
+	for _, entry := range lockFiles {
+		if !seen[entry] {
+			cache.removeOrphanedLockFile(entry)
+		}
+	}
+	// evict removes an entry from the cache, and returns true if it did so.
+	evict := func(entry *cacheEntry, reason string) bool {
+		if _, marked := cache.isMarked(entry.Path); marked {
+			return false
+		}
+		log.Debug("Cleaning %s (%s), used %s, saves up to %s", entry.Path, reason, humanize.Time(time.Unix(entry.Mtime, 0)), humanize.Bytes(entry.Size))
+		if err := cache.cleanPath(entry.Path); err != nil {
+			log.Warning("Error while cleaning cache: %s", err)
+			return false
+		}
+		// A file is only freed once the last entry referring to it is removed.
+		for _, id := range entry.Files {
+			f := files[id]
+			f.Refs--
+			if f.Refs == 0 && f.Unshared {
+				totalSize -= f.Size
+				freeSpace += f.Size
+			}
+		}
+		return true
+	}
+	// First evict anything that hasn't been used for too long, regardless of how big the cache is.
+	if policy.MaxAge > 0 {
+		cutoff := time.Now().Add(-policy.MaxAge).Unix()
+		remaining := candidates[:0]
+		for _, entry := range candidates {
+			if entry.Mtime >= cutoff || !evict(entry, "unused for too long") {
+				remaining = append(remaining, entry)
+			}
+		}
+		candidates = remaining
+	}
+	overSize := totalSize >= policy.HighWaterMark
+	if !overSize && freeSpace >= policy.MinFreeSpace {
+		return totalSize // Nothing more to do, cache is small enough.
 	}
 	// OK, we need to slim it down a bit. We implement a simple LRU algorithm.
-	sort.Slice(entries, func(i, j int) bool {
-		diff := entries[i].Atime - entries[j].Atime
-		if diff > -accessTimeGracePeriod && diff < accessTimeGracePeriod {
-			return entries[i].Size > entries[j].Size
+	slices.SortFunc(candidates, func(a, b *cacheEntry) int {
+		if diff := a.Mtime - b.Mtime; diff > -accessTimeGracePeriod && diff < accessTimeGracePeriod {
+			return cmp.Compare(b.Size, a.Size)
 		}
-		return entries[i].Atime < entries[j].Atime
+		return cmp.Compare(a.Mtime, b.Mtime)
 	})
-	for _, entry := range entries {
-		if _, marked := cache.isMarked(entry.Path); marked {
-			continue
-		}
-
-		log.Debug("Cleaning %s, accessed %s, saves %s", entry.Path, humanize.Time(time.Unix(entry.Atime, 0)), humanize.Bytes(entry.Size))
-		// Try to rename the directory first so we don't delete bits while someone might access them.
-		newPath := entry.Path + "="
-		if err := os.Rename(entry.Path, newPath); err != nil {
-			log.Errorf("Couldn't rename %s: %s", entry.Path, err)
-			continue
-		}
-		if err := fs.RemoveAll(newPath); err != nil {
-			log.Errorf("Couldn't remove %s: %s", newPath, err)
-			continue
-		}
-		totalSize -= entry.Size
-		if totalSize < lowWaterMark {
+	for _, entry := range candidates {
+		if overSize && totalSize >= policy.LowWaterMark {
+			evict(entry, "cache is too large")
+		} else if freeSpace < policy.MinFreeSpace {
+			evict(entry, "disk is too full")
+		} else {
 			break
 		}
 	}
+	if freeSpace < policy.MinFreeSpace {
+		log.Warning("Free disk space is low (%s available), but there is nothing more that can be removed from the dir cache.", humanize.Bytes(freeSpace))
+		log.Warning("The rest of it is linked into plz-out directories; running plz clean in any old repos or worktrees you no longer need would free it.")
+	}
 	return totalSize
+}
+
+// touch updates the modification time of a cache entry to mark it as recently used.
+func (cache *dirCache) touch(path string, info os.FileInfo) {
+	if time.Since(info.ModTime()) < touchInterval {
+		return // Updated recently enough already
+	}
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err != nil {
+		log.Debug("Failed to update modification time of %s: %s", path, err)
+	}
+}
+
+func (cache *dirCache) cleanPath(path string) error {
+	lockFile, err := lockEntry(path, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer core.ReleaseFileLock(lockFile)
+
+	// Try to rename the directory first so if anything goes wrong we leave it inaccessible to anyone else
+	newPath := path + "="
+	if err := os.Rename(path, newPath); err != nil {
+		return fmt.Errorf("Couldn't rename %s: %w", path, err)
+	}
+	if err := fs.RemoveAll(newPath); err != nil {
+		return fmt.Errorf("Couldn't remove %s: %w", newPath, err)
+	}
+	// We still hold the lock while removing it, so anyone waiting on it will see it's gone (see lockEntry).
+	if err := os.Remove(path + ".lock"); err != nil {
+		log.Debug("Failed to remove lock file for %s: %s", path, err)
+	}
+	return nil
+}
+
+// removeOrphanedLockFile removes the lock file for a cache entry that doesn't exist.
+// It does nothing if anyone else is currently using the lock, or if the entry has since been created.
+func (cache *dirCache) removeOrphanedLockFile(path string) {
+	lockPath := path + ".lock"
+	lockFile := tryLock(lockPath, 0)
+	if lockFile == nil {
+		return
+	}
+	defer core.ReleaseFileLock(lockFile)
+	if !isLockFile(lockFile, lockPath) || core.PathExists(path) {
+		return
+	}
+	if err := os.Remove(lockPath); err != nil {
+		log.Debug("Failed to remove orphaned lock file %s: %s", lockPath, err)
+	}
+}
+
+// lockEntry acquires a lock (shared or exclusive, as given by how) on the lock file for a cache entry.
+// Lock files are deleted while they're held when cleaning, so a process that was waiting for one can end up
+// holding a lock on a file that no longer exists, while someone else creates and locks a new one.
+// We check for that after acquiring the lock and retry if so.
+func lockEntry(path string, how int) (*os.File, error) {
+	lockPath := path + ".lock"
+	for {
+		var lockFile *os.File
+		var err error
+		if how == syscall.LOCK_EX {
+			lockFile, err = core.AcquireExclusiveFileLock(lockPath)
+		} else {
+			lockFile, err = core.AcquireSharedFileLock(lockPath)
+		}
+		if err != nil {
+			return nil, err
+		} else if isLockFile(lockFile, lockPath) {
+			return lockFile, nil
+		}
+		core.ReleaseFileLock(lockFile)
+	}
+}
+
+// isLockFile returns true if the given open file is still the one at the given path.
+func isLockFile(lockFile *os.File, path string) bool {
+	info, err := lockFile.Stat()
+	if err != nil {
+		return false
+	}
+	info2, err := os.Stat(path)
+	return err == nil && os.SameFile(info, info2)
+}
+
+// tryLock opens the given file (with any extra flags given) and takes an exclusive lock on it without waiting.
+// It returns nil if the file can't be opened or someone else already has it locked.
+func tryLock(path string, flag int) *os.File {
+	f, err := os.OpenFile(path, os.O_RDWR|flag, 0644)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Debug("Failed to open lock file %s: %s", path, err)
+		}
+		return nil
+	} else if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil
+	}
+	return f
 }
 
 // shouldClean returns true if we should clean this file.

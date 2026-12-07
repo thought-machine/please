@@ -7,6 +7,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/thought-machine/please/src/fs"
@@ -146,6 +147,11 @@ func IterInputs(state *BuildState, graph *BuildGraph, target *BuildTarget, inclu
 					if !yield(p) {
 						return false
 					}
+					for runDep := range graph.TargetOrDie(p).IterAllRuntimeDependencies(graph) {
+						if !yield(runDep) {
+							return false
+						}
+					}
 				}
 				return true
 			}
@@ -157,12 +163,29 @@ func IterInputs(state *BuildState, graph *BuildGraph, target *BuildTarget, inclu
 				if !yield(dependency.Label) {
 					return false
 				}
+				for runDep := range graph.TargetOrDie(dependency.Label).IterAllRuntimeDependencies(graph) {
+					if !yield(runDep) {
+						return false
+					}
+				}
 			}
 
 			done[dependency.Label] = true
 			if target == dependency || (target.NeedsTransitiveDependencies && !dependency.OutputIsComplete) {
-				for _, dep := range dependency.BuildDependencies() {
-					for dep2 := range recursivelyProvideFor(graph, target, dependency, dep.Label) {
+				// TODO(peterebden): We are maintaining a particular ordering here to avoid causing rebuilds.
+				// At some point when we are happy to do so, we should push this up to places that care
+				// (e.g. incrementality.go).
+				deps := slices.SortedFunc(func(yield func(BuildLabel) bool) {
+					for dep := range dependency.BuildDependencies() {
+						for _, provided := range graph.TargetOrDie(dep).ProvideFor(dependency) {
+							if !yield(provided) {
+								return
+							}
+						}
+					}
+				}, BuildLabel.Compare)
+				for _, dep := range deps {
+					for dep2 := range recursivelyProvideFor(graph, target, dependency, dep) {
 						if !done[dep2] && !dependency.IsTool(dep2) {
 							if !inner(graph.TargetOrDie(dep2)) {
 								return false
@@ -171,7 +194,7 @@ func IterInputs(state *BuildState, graph *BuildGraph, target *BuildTarget, inclu
 					}
 				}
 			} else {
-				for _, dep := range dependency.ExportedDependencies() {
+				for dep := range dependency.ExportedDependencies() {
 					for dep2 := range recursivelyProvideFor(graph, target, dependency, dep) {
 						if !done[dep2] {
 							if !inner(graph.TargetOrDie(dep2)) {
@@ -251,9 +274,18 @@ func IterRuntimeFiles(graph *BuildGraph, target *BuildTarget, absoluteOuts bool,
 		}
 
 		outDir := target.OutDir()
-		for _, out := range target.Outputs() {
+		for _, out := range target.Outputs(graph) {
 			if !pushOut(filepath.Join(outDir, out), out) {
 				return
+			}
+		}
+
+		for runDep := range target.IterAllRuntimeDependencies(graph) {
+			fullPaths := runDep.FullPaths(graph)
+			for i, depPath := range runDep.Paths(graph) {
+				if !pushOut(fullPaths[i], depPath) {
+					return
+				}
 			}
 		}
 
@@ -264,6 +296,18 @@ func IterRuntimeFiles(graph *BuildGraph, target *BuildTarget, absoluteOuts bool,
 					return
 				}
 			}
+			label, ok := data.Label()
+			if !ok {
+				continue
+			}
+			for runDep := range graph.TargetOrDie(label).IterAllRuntimeDependencies(graph) {
+				fullPaths := runDep.FullPaths(graph)
+				for i, depPath := range runDep.Paths(graph) {
+					if !pushOut(fullPaths[i], depPath) {
+						return
+					}
+				}
+			}
 		}
 
 		if target.Test != nil {
@@ -272,6 +316,18 @@ func IterRuntimeFiles(graph *BuildGraph, target *BuildTarget, absoluteOuts bool,
 				for i, toolPath := range tool.Paths(graph) {
 					if !pushOut(fullPaths[i], toolPath) {
 						return
+					}
+				}
+				label, ok := tool.Label()
+				if !ok {
+					continue
+				}
+				for runDep := range graph.TargetOrDie(label).IterAllRuntimeDependencies(graph) {
+					fullPaths := runDep.FullPaths(graph)
+					for i, depPath := range runDep.Paths(graph) {
+						if !pushOut(fullPaths[i], depPath) {
+							return
+						}
 					}
 				}
 			}
@@ -285,12 +341,36 @@ func IterRuntimeFiles(graph *BuildGraph, target *BuildTarget, absoluteOuts bool,
 						return
 					}
 				}
+				label, ok := data.Label()
+				if !ok {
+					continue
+				}
+				for runDep := range graph.TargetOrDie(label).IterAllRuntimeDependencies(graph) {
+					fullPaths := runDep.FullPaths(graph)
+					for i, depPath := range runDep.Paths(graph) {
+						if !pushOut(fullPaths[i], depPath) {
+							return
+						}
+					}
+				}
 			}
 			for _, tool := range target.AllDebugTools() {
 				fullPaths := tool.FullPaths(graph)
 				for i, toolPath := range tool.Paths(graph) {
 					if !pushOut(fullPaths[i], toolPath) {
 						return
+					}
+				}
+				label, ok := tool.Label()
+				if !ok {
+					continue
+				}
+				for runDep := range graph.TargetOrDie(label).IterAllRuntimeDependencies(graph) {
+					fullPaths := runDep.FullPaths(graph)
+					for i, depPath := range runDep.Paths(graph) {
+						if !pushOut(fullPaths[i], depPath) {
+							return
+						}
 					}
 				}
 			}
@@ -363,9 +443,19 @@ func IterInputPaths(graph *BuildGraph, target *BuildTarget) iter.Seq[string] {
 					}
 				}
 
-				// Finally recurse for all the deps of this rule.
-				for _, dep := range target.Dependencies() {
-					for d := range recursivelyProvideFor(graph, target, dep, dep.Label) {
+				// Finally recurse for all the deps of this rule, again in a deterministic order.
+				deps := slices.SortedFunc(func(yield func(BuildLabel) bool) {
+					for dep := range target.DeclaredDependencies() {
+						for _, provided := range graph.TargetOrDie(dep).ProvideFor(target) {
+							if !yield(provided) {
+								return
+							}
+						}
+					}
+				}, BuildLabel.Compare)
+				for _, dep := range deps {
+					t := graph.TargetOrDie(dep)
+					for d := range recursivelyProvideFor(graph, target, t, t.Label) {
 						if !inner(graph.TargetOrDie(d)) {
 							return false
 						}

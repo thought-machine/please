@@ -92,7 +92,8 @@ func somePath(graph *core.BuildGraph, target1, target2 *core.BuildTarget, seen, 
 		return nil
 	}
 	seen[target1.Label] = struct{}{}
-	for _, dep := range target1.DeclaredDependencies() {
+	// Sorted so we always report the same path back; DeclaredDependencies yields in declaration order.
+	for _, dep := range slices.SortedFunc(target1.DeclaredDependencies(), core.BuildLabel.Compare) {
 		if t := graph.Target(dep); t != nil {
 			if _, present := except[t.Label]; present {
 				continue
@@ -104,7 +105,7 @@ func somePath(graph *core.BuildGraph, target1, target2 *core.BuildTarget, seen, 
 			}
 		}
 	}
-	if target1.Subrepo != nil && target1.Subrepo.Target != nil {
+	if target1.Subrepo.IsExternal() {
 		if path := somePath(graph, target1.Subrepo.Target, target2, seen, except); len(path) != 0 {
 			return append([]core.BuildLabel{target1.Label}, path...)
 		}

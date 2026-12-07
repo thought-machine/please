@@ -7,18 +7,22 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	iofs "io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/uploadinfo"
 	pb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/bazelbuild/remote-apis/build/bazel/semver"
+	"github.com/golang-jwt/jwt/v5"
 	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
@@ -41,22 +45,11 @@ var downloadErrors = metrics.NewCounterVec(
 	[]string{"ci"},
 )
 
-var directoriesRetrieved = metrics.NewCounterVec(
-	"remote",
-	"dirs_retrieved_total",
-	"Number of directories retrieved from cache",
-	[]string{"ci"},
-)
-
-var directoriesDownloaded = metrics.NewCounterVec(
-	"remote",
-	"dirs_downloaded_total",
-	"Number of directories downloaded from remote",
-	[]string{"ci"},
-)
-
 // xattrName is the name we use to record attributes on files.
 const xattrName = "user.plz_hash_remote"
+
+// nodeXattrName is the name we use to record the digests of individual outputs of filegroups that we download.
+const nodeXattrName = "user.plz_hash_remote_node"
 
 // sum calculates a checksum for a byte slice.
 func (c *Client) sum(b []byte) []byte {
@@ -142,7 +135,6 @@ func (c *Client) outputTree(target *core.BuildTarget, ar *pb.ActionResult) (*pb.
 		Root: &pb.Directory{
 			Files:       make([]*pb.FileNode, len(ar.OutputFiles)),
 			Directories: make([]*pb.DirectoryNode, 0, len(ar.OutputDirectories)),
-			Symlinks:    make([]*pb.SymlinkNode, len(ar.OutputFileSymlinks)+len(ar.OutputDirectorySymlinks)), //nolint:staticcheck
 		},
 	}
 	// N.B. At this point the various things we stick into this Directory proto can be in
@@ -169,13 +161,39 @@ func (c *Client) outputTree(target *core.BuildTarget, ar *pb.ActionResult) (*pb.
 			Digest: c.digestMessage(tree.Root),
 		})
 	}
-	for i, s := range append(ar.OutputFileSymlinks, ar.OutputDirectorySymlinks...) { //nolint:staticcheck
+	symlinks := outputSymlinks(ar)
+	o.Root.Symlinks = make([]*pb.SymlinkNode, len(symlinks))
+	for i, s := range symlinks {
 		o.Root.Symlinks[i] = &pb.SymlinkNode{
 			Name:   target.GetRealOutput(s.Path),
 			Target: s.Target,
 		}
 	}
 	return o, nil
+}
+
+// outputSymlinks returns all the output symlinks from an action result.
+// Since REAPI 2.1, servers populate output_symlinks when the Command uses output_paths (which we
+// always do). Servers that also want to be compatible with 2.0 populate the deprecated per-type
+// fields as well, and older servers only populate those.
+func outputSymlinks(ar *pb.ActionResult) []*pb.OutputSymlink {
+	if len(ar.OutputSymlinks) > 0 {
+		return ar.OutputSymlinks
+	}
+	return slices.Concat(ar.OutputFileSymlinks, ar.OutputDirectorySymlinks)
+}
+
+// sdkActionResult returns a version of the given action result suitable for passing to the SDK.
+// The SDK only understands the deprecated symlink fields, so if the server populated only
+// output_symlinks we copy them over, otherwise the SDK silently ignores them.
+func sdkActionResult(ar *pb.ActionResult) *pb.ActionResult {
+	if len(ar.OutputSymlinks) == 0 || len(ar.OutputFileSymlinks) > 0 || len(ar.OutputDirectorySymlinks) > 0 {
+		return ar
+	}
+	ar = proto.Clone(ar).(*pb.ActionResult)
+	// The SDK treats both deprecated fields the same, so there's no need to separate them out.
+	ar.OutputFileSymlinks = ar.OutputSymlinks
+	return ar
 }
 
 // setOutputDirectoryOuts sets the output on the target based on the outputs in the action result
@@ -201,16 +219,17 @@ func (c *Client) setOutputDirectoryOuts(target *core.BuildTarget, actionResultFS
 	return nil
 }
 
-// readDirectory reads a Directory proto, possibly using a local cache, otherwise going to the remote
+// readDirectory reads a Directory proto from the CAS, caching it for future calls.
 func (c *Client) readDirectory(dg *pb.Digest) (*pb.Directory, error) {
 	if dir, present := c.directories.Load(dg.Hash); present {
-		directoriesRetrieved.WithLabelValues(metrics.CILabel).Inc()
 		return dir.(*pb.Directory), nil
 	}
 	dir := &pb.Directory{}
-	_, err := c.client.ReadProto(context.Background(), digest.NewFromProtoUnvalidated(dg), dir)
-	directoriesDownloaded.WithLabelValues(metrics.CILabel).Inc()
-	return dir, err
+	if _, err := c.client.ReadProto(context.Background(), digest.NewFromProtoUnvalidated(dg), dir); err != nil {
+		return nil, err
+	}
+	c.directories.Store(dg.Hash, dir)
+	return dir, nil
 }
 
 // maybeGetOutDir will get the output directory based on the directory provided. If there's no matching directory, this
@@ -271,9 +290,7 @@ func (c *Client) retrieveLocalResults(target *core.BuildTarget, digest *pb.Diges
 		if err != nil {
 			log.Warningf("Failed to retrieve stored metadata for target %s, %v", target.Label, err)
 		}
-		// Empty filegroups have empty action results
-		isEmptyFilegroup := target.IsFilegroup && len(target.AllSources()) == 0
-		if metadata != nil && (len(metadata.RemoteAction) > 0 || isEmptyFilegroup) {
+		if metadata != nil && len(metadata.RemoteAction) > 0 {
 			ar := &pb.ActionResult{}
 			outputs := &pb.Tree{}
 			if err := proto.Unmarshal(metadata.RemoteAction, ar); err != nil {
@@ -296,7 +313,7 @@ func (c *Client) retrieveLocalResults(target *core.BuildTarget, digest *pb.Diges
 // outputsExist returns true if the outputs for this target exist and are up to date.
 func (c *Client) outputsExist(target *core.BuildTarget, digest *pb.Digest) bool {
 	hash, _ := hex.DecodeString(digest.Hash)
-	for _, out := range target.FullOutputs() {
+	for _, out := range target.FullOutputs(c.state.Graph) {
 		if !bytes.Equal(hash, fs.ReadAttr(out, xattrName, c.state.XattrsSupported)) {
 			return false
 		}
@@ -307,7 +324,7 @@ func (c *Client) outputsExist(target *core.BuildTarget, digest *pb.Digest) bool 
 // recordAttrs sets the xattrs on output files which we will use in outputsExist in future runs.
 func (c *Client) recordAttrs(target *core.BuildTarget, digest *pb.Digest) {
 	hash, _ := hex.DecodeString(digest.Hash)
-	for _, out := range target.FullOutputs() {
+	for _, out := range target.FullOutputs(c.state.Graph) {
 		fs.RecordAttr(out, hash, xattrName, c.state.XattrsSupported)
 	}
 }
@@ -323,30 +340,61 @@ func mustMarshal(msg proto.Message) []byte {
 	return b
 }
 
+// negotiateAPIVersion picks the highest API version that both we and the server support.
+// If the server supports none of our versions, but does support one it considers deprecated, we
+// use that and return true for the second return value.
+// This follows the same logic as Bazel does.
+func negotiateAPIVersion(caps *pb.ServerCapabilities) (*semver.SemVer, bool, error) {
+	if v := highestCommonVersion(caps.LowApiVersion, caps.HighApiVersion); v != nil {
+		return v, false, nil
+	} else if caps.DeprecatedApiVersion != nil {
+		if v := highestCommonVersion(caps.DeprecatedApiVersion, caps.HighApiVersion); v != nil {
+			return v, true, nil
+		}
+	}
+	return nil, false, fmt.Errorf("Unsupported API version; we support %s - %s but server only supports %s - %s", printVer(&lowAPIVersion), printVer(&highAPIVersion), printVer(caps.LowApiVersion), printVer(caps.HighApiVersion))
+}
+
+// highestCommonVersion returns the highest version in the overlap between our supported
+// versions and the given range, or nil if they don't overlap.
+func highestCommonVersion(low, high *semver.SemVer) *semver.SemVer {
+	if lessThan(low, &lowAPIVersion) {
+		low = &lowAPIVersion
+	}
+	if lessThan(&highAPIVersion, high) {
+		high = &highAPIVersion
+	}
+	if lessThan(high, low) {
+		return nil
+	}
+	return high
+}
+
 // lessThan returns true if the given semver instance is less than another one.
+// Either may be nil, which is treated as 0.0.0.
 func lessThan(a, b *semver.SemVer) bool {
-	if a.Major < b.Major {
+	if a.GetMajor() < b.GetMajor() {
 		return true
-	} else if a.Major > b.Major {
+	} else if a.GetMajor() > b.GetMajor() {
 		return false
-	} else if a.Minor < b.Minor {
+	} else if a.GetMinor() < b.GetMinor() {
 		return true
-	} else if a.Minor > b.Minor {
+	} else if a.GetMinor() > b.GetMinor() {
 		return false
-	} else if a.Patch < b.Patch {
+	} else if a.GetPatch() < b.GetPatch() {
 		return true
-	} else if a.Patch > b.Patch {
+	} else if a.GetPatch() > b.GetPatch() {
 		return false
 	}
-	return a.Prerelease < b.Prerelease
+	return a.GetPrerelease() < b.GetPrerelease()
 }
 
 // printVer pretty-prints a semver message.
 // The default stringing of them is so bad as to be completely unreadable.
 func printVer(v *semver.SemVer) string {
-	msg := fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
-	if v.Prerelease != "" {
-		msg += "-" + v.Prerelease
+	msg := fmt.Sprintf("%d.%d.%d", v.GetMajor(), v.GetMinor(), v.GetPatch())
+	if v.GetPrerelease() != "" {
+		msg += "-" + v.GetPrerelease()
 	}
 	return msg
 }
@@ -412,6 +460,9 @@ type dirBuilder struct {
 	c    *Client
 	root *pb.Directory
 	dirs map[string]*pb.Directory
+	// The digests we've calculated for directories in dirs, so we can tell them apart from directories
+	// that were added by digest if we're built more than once.
+	digests map[string]string
 }
 
 func newDirBuilder(c *Client) *dirBuilder {
@@ -421,8 +472,9 @@ func newDirBuilder(c *Client) *dirBuilder {
 			".": root, // Ensure the root is in there
 			"":  root, // Some things might try to name it this way
 		},
-		root: root,
-		c:    c,
+		digests: map[string]string{},
+		root:    root,
+		c:       c,
 	}
 }
 
@@ -454,93 +506,132 @@ func (b *dirBuilder) dir(dir, child string) *pb.Directory {
 // Build "builds" the directory. It calculates the digests of all the items in the directory tree, and returns the root
 // directory. If ch is non-nil, it will upload the directory protos to ch. Build doesn't upload any of the actual files
 // in the directory tree, just the protos.
-func (b *dirBuilder) Build(ch chan<- *uploadinfo.Entry) *pb.Directory {
+//
+// Directories with the same name (e.g. output directories of two dependencies in the same package, or one
+// alongside individual output files under the same directory) are merged together, which may require reading
+// their Directory protos from the remote.
+func (b *dirBuilder) Build(ch chan<- *uploadinfo.Entry) (*pb.Directory, error) {
 	// Upload the directory structure
-	b.walk(".", ch)
-	return b.root
+	if _, err := b.walk(".", ch); err != nil {
+		return nil, err
+	}
+	return b.root, nil
 }
 
-// Node returns either the file or directory corresponding to the given path (or nil for both if not found)
-func (b *dirBuilder) Node(name string) (*pb.DirectoryNode, *pb.FileNode) {
-	dir := b.Dir(filepath.Dir(name))
-	base := filepath.Base(name)
-	for _, d := range dir.Directories {
-		if d.Name == base {
-			return d, nil
-		}
-	}
-	for _, f := range dir.Files {
-		if f.Name == base {
-			return nil, f
-		}
-	}
-	return nil, nil
-}
-
-// Tree returns the tree rooted at a given directory name.
-// It does not calculate digests or upload, so call Build beforehand if that is needed.
-func (b *dirBuilder) Tree(root string) *pb.Tree {
-	d := b.dir(root, "")
-	tree := &pb.Tree{Root: d}
-	b.tree(tree, root, d)
-	return tree
-}
-
-func (b *dirBuilder) tree(tree *pb.Tree, root string, dir *pb.Directory) {
-	tree.Children = append(tree.Children, dir)
-	for _, d := range dir.Directories {
-		name := filepath.Join(root, d.Name)
-		b.tree(tree, name, b.dirs[name])
-	}
+// Node returns the file, directory or symlink corresponding to the given path (or nil for all if not found)
+func (b *dirBuilder) Node(name string) (*pb.DirectoryNode, *pb.FileNode, *pb.SymlinkNode) {
+	return findNode(b.Dir(filepath.Dir(name)), filepath.Base(name))
 }
 
 // Walk walks the directory tree calculating the digest. If ch is non-nil, it will also upload the direcory protos.
 // Walk does not upload the actual files in the tree, just the tree structure.
-func (b *dirBuilder) walk(name string, ch chan<- *uploadinfo.Entry) *pb.Digest {
+func (b *dirBuilder) walk(name string, ch chan<- *uploadinfo.Entry) (*pb.Digest, error) {
 	dir := b.dirs[name]
+	if err := b.mergeDirs(name, dir); err != nil {
+		return nil, err
+	}
 	for _, d := range dir.Directories {
-		if d.Digest == nil { // It's not nil if we're reusing outputs from an earlier call.
-			d.Digest = b.walk(filepath.Join(name, d.Name), ch)
+		if d.Digest == nil { // It's not nil if it was added by digest (e.g. the output of another target)
+			dg, err := b.walk(filepath.Join(name, d.Name), ch)
+			if err != nil {
+				return nil, err
+			}
+			d.Digest = dg
 		}
 	}
 	// The protocol requires that these are sorted into lexicographic order. Not all servers
 	// necessarily care, but some do, and we should be compliant.
-	files := dir.Files
-	dirs := dir.Directories
-	syms := dir.Symlinks
-	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
-	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
-	sort.Slice(syms, func(i, j int) bool { return syms[i].Name < syms[j].Name })
-
 	// Ensure there are not duplicates in these slices.
-	last := ""
-	dir.Files = files[:0]
-	for _, f := range files {
-		if f.Name != last {
-			dir.Files = append(dir.Files, f)
-			last = f.Name
-		}
-	}
-	dir.Directories = dirs[:0]
-	for _, d := range dirs {
-		if d.Name != last {
-			dir.Directories = append(dir.Directories, d)
-			last = d.Name
-		}
-	}
-	dir.Symlinks = syms[:0]
-	for _, s := range syms {
-		if s.Name != last {
-			dir.Symlinks = append(dir.Symlinks, s)
-			last = s.Name
-		}
-	}
+	dir.Files = sortUnique(dir.Files, (*pb.FileNode).GetName)
+	dir.Directories = sortUnique(dir.Directories, (*pb.DirectoryNode).GetName)
+	dir.Symlinks = sortUnique(dir.Symlinks, (*pb.SymlinkNode).GetName)
 
 	entry, _ := uploadinfo.EntryFromProto(dir)
 	if ch != nil {
 		ch <- entry
 	}
-	return entry.Digest.ToProto()
+	b.digests[name] = entry.Digest.Hash
+	return entry.Digest.ToProto(), nil
+}
+
+// mergeDirs ensures that each subdirectory of the given directory appears only once in it.
+// A subdirectory needs merging if it's been added more than once with different digests, or if it was added by
+// digest and also has contents added to it in the builder (e.g. via Dir). In that case its contents are expanded
+// into the builder, and it's replaced by a single entry whose digest will be calculated when it's walked.
+func (b *dirBuilder) mergeDirs(name string, dir *pb.Directory) error {
+	byName := make(map[string][]*pb.DirectoryNode, len(dir.Directories))
+	for _, d := range dir.Directories {
+		byName[d.Name] = append(byName[d.Name], d)
+	}
+	if len(byName) == len(dir.Directories) && !b.hasExpandedDigestNodes(name, dir) {
+		return nil // Nothing to do; this is by far the most common case.
+	}
+	dirs := make([]*pb.DirectoryNode, 0, len(byName))
+	for _, d := range dir.Directories {
+		nodes, present := byName[d.Name]
+		if !present {
+			continue // Already handled this name
+		}
+		delete(byName, d.Name)
+		path := filepath.Join(name, d.Name)
+		digests := b.unbuiltDigests(path, nodes)
+		_, inBuilder := b.dirs[path]
+		if len(digests) == 0 || (len(digests) == 1 && !inBuilder) {
+			dirs = append(dirs, nodes[0]) // Either entirely the builder's own, or one directory added multiple times
+			continue
+		}
+		sub, present := b.dirs[path]
+		if !present {
+			sub = &pb.Directory{}
+			b.dirs[path] = sub
+		}
+		for _, dg := range digests {
+			contents, err := b.c.readDirectory(dg)
+			if err != nil {
+				return fmt.Errorf("failed to read directory %s for merging: %w", path, err)
+			}
+			// Any subdirectories of these that need further merging are handled when we walk sub.
+			sub.Files = append(sub.Files, contents.Files...)
+			sub.Directories = append(sub.Directories, contents.Directories...)
+			sub.Symlinks = append(sub.Symlinks, contents.Symlinks...)
+		}
+		delete(b.digests, path) // Its contents have changed, so it'll need to be walked again
+		dirs = append(dirs, &pb.DirectoryNode{Name: d.Name})
+	}
+	dir.Directories = dirs
+	return nil
+}
+
+// hasExpandedDigestNodes returns true if any subdirectory of the given directory was added by digest but also has
+// contents in the builder.
+func (b *dirBuilder) hasExpandedDigestNodes(name string, dir *pb.Directory) bool {
+	for _, d := range dir.Directories {
+		path := filepath.Join(name, d.Name)
+		if _, present := b.dirs[path]; present && d.Digest != nil && b.digests[path] != d.Digest.Hash {
+			return true
+		}
+	}
+	return false
+}
+
+// unbuiltDigests returns the distinct digests of the given nodes (which are all for the given path) that weren't
+// calculated by this builder.
+func (b *dirBuilder) unbuiltDigests(path string, nodes []*pb.DirectoryNode) []*pb.Digest {
+	var digests []*pb.Digest
+	for _, n := range nodes {
+		if n.Digest == nil || n.Digest.Hash == b.digests[path] {
+			continue
+		} else if !slices.ContainsFunc(digests, func(dg *pb.Digest) bool { return dg.Hash == n.Digest.Hash }) {
+			digests = append(digests, n.Digest)
+		}
+	}
+	return digests
+}
+
+// sortUnique sorts the given nodes by name and removes any with duplicate names (keeping the first of each).
+func sortUnique[T any](nodes []T, name func(T) string) []T {
+	slices.SortStableFunc(nodes, func(a, b T) int { return strings.Compare(name(a), name(b)) })
+	return slices.CompactFunc(nodes, func(a, b T) bool { return name(a) == name(b) })
 }
 
 // convertPlatform converts the platform entries from the config into a Platform proto.
@@ -571,9 +662,9 @@ func (c *Client) targetPlatformProperties(target *core.BuildTarget) *pb.Platform
 }
 
 // removeOutputs removes all outputs for a target.
-func removeOutputs(target *core.BuildTarget) error {
+func (c *Client) removeOutputs(target *core.BuildTarget) error {
 	outDir := target.OutDir()
-	for _, out := range target.Outputs() {
+	for _, out := range target.Outputs(c.state.Graph) {
 		if err := fs.RemoveAll(filepath.Join(outDir, out)); err != nil {
 			return fmt.Errorf("Failed to remove output for %s: %s", target, err)
 		}
@@ -609,19 +700,42 @@ func reencodeSRI(target *core.BuildTarget, h string) string {
 
 // dialOpts returns a set of dial options to apply based on the config.
 func (c *Client) dialOpts() ([]grpc.DialOption, error) {
-	opts := []grpc.DialOption{
-		grpc.WithStatsHandler(c.stats),
-		// Set an arbitrarily large (400MB) max message size so it isn't a limitation.
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(419430400)),
-		grpc.WithChainUnaryInterceptor(grpc_prometheus.UnaryClientInterceptor),
-		grpc.WithChainStreamInterceptor(grpc_prometheus.StreamClientInterceptor),
+	opts := make([]grpc.DialOption, 4, 7)
+	opts[0] = grpc.WithStatsHandler(c.stats)
+	// Set an arbitrarily large (400MB) max message size so it isn't a limitation.
+	opts[1] = grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(419430400))
+	opts[2] = grpc.WithChainUnaryInterceptor(grpc_prometheus.UnaryClientInterceptor)
+	opts[3] = grpc.WithChainStreamInterceptor(grpc_prometheus.StreamClientInterceptor)
+
+	if len(c.state.Config.Remote.GRPCMetadata) != 0 {
+		kv := make([]string, 0, 2*len(c.state.Config.Remote.GRPCMetadata))
+		for _, entry := range c.state.Config.Remote.GRPCMetadata {
+			key, value, ok := strings.Cut(entry, "=")
+			if !ok || key == "" {
+				return nil, fmt.Errorf("invalid remote.metadata entry %q, expected key=value", entry)
+			}
+			kv = append(kv, key, value)
+		}
+		opts = append(opts,
+			grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, callOpts ...grpc.CallOption) error {
+				return invoker(metadata.AppendToOutgoingContext(ctx, kv...), method, req, reply, cc, callOpts...)
+			}),
+			grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, callOpts ...grpc.CallOption) (grpc.ClientStream, error) {
+				return streamer(metadata.AppendToOutgoingContext(ctx, kv...), desc, cc, method, callOpts...)
+			}),
+		)
 	}
-	if c.state.Config.Remote.TokenFile == "" {
+
+	if c.state.Config.Remote.AuthCommand != "" {
+		return append(opts, grpc.WithPerRPCCredentials(&commandCredProvider{
+			command: c.state.Config.Remote.AuthCommand,
+		})), nil
+	} else if c.state.Config.Remote.TokenFile == "" {
 		return opts, nil
 	}
 	token, err := os.ReadFile(c.state.Config.Remote.TokenFile)
 	if err != nil {
-		return opts, fmt.Errorf("Failed to load token from file: %s", err)
+		return opts, fmt.Errorf("failed to load token from file: %s", err)
 	}
 	return append(opts, grpc.WithPerRPCCredentials(preSharedToken(string(token)))), nil
 }
@@ -631,7 +745,7 @@ func (c *Client) dialOpts() ([]grpc.DialOption, error) {
 // The special-casing is important to make remote_file hash properly (also so you can
 // calculate it manually by sha256sum'ing the file).
 func (c *Client) outputHash(ar *pb.ActionResult) string {
-	if len(ar.OutputFiles) == 1 && len(ar.OutputDirectories) == 0 && len(ar.OutputFileSymlinks) == 0 && len(ar.OutputDirectorySymlinks) == 0 { //nolint:staticcheck
+	if len(ar.OutputFiles) == 1 && len(ar.OutputDirectories) == 0 && len(outputSymlinks(ar)) == 0 {
 		return ar.OutputFiles[0].Digest.Hash
 	}
 	return c.digestMessage(ar).Hash
@@ -646,7 +760,7 @@ func preSharedToken(token string) tokenCredProvider {
 
 type tokenCredProvider map[string]string
 
-func (cred tokenCredProvider) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
+func (cred tokenCredProvider) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
 	return cred, nil
 }
 
@@ -666,4 +780,54 @@ func (c *Client) contextWithMetadata(target *core.BuildTarget) context.Context {
 		},
 	})
 	return metadata.NewOutgoingContext(context.Background(), metadata.Pairs(key, string(b)))
+}
+
+type commandCredProvider struct {
+	command string    // the command to run
+	token   string    // the token we last retrieved
+	expiry  time.Time // expiry time of the last token
+	lock    sync.Mutex
+}
+
+func (cred *commandCredProvider) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
+	token, err := cred.getToken(ctx)
+	return map[string]string{
+		"authorization": "Bearer " + token,
+	}, err
+}
+
+// tokenExpiryMargin is taken off token expiry times to avoid any issues with time sync or network delay.
+const tokenExpiryMargin = 20 * time.Second
+
+func (cred *commandCredProvider) getToken(ctx context.Context) (string, error) {
+	// Use the mutex to singleflight checking & getting a new token
+	cred.lock.Lock()
+	defer cred.lock.Unlock()
+	if cred.expiry.After(time.Now()) {
+		return cred.token, nil
+	}
+	log.Debug("Refreshing RPC auth token: %s", cred.command)
+	out, err := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", cred.command).Output()
+	if err != nil {
+		if eerr, ok := errors.AsType[*exec.ExitError](err); ok {
+			return "", fmt.Errorf("%w: %s", eerr, string(eerr.Stderr))
+		}
+		return "", err
+	}
+	log.Debug("Refreshed RPC auth token")
+	cred.token = strings.TrimSpace(string(out))
+
+	claims := jwt.RegisteredClaims{}
+	// ParseUnverified because we just want the expiry; we are not the ones who validate this token.
+	if _, _, err := jwt.NewParser().ParseUnverified(cred.token, &claims); err == nil && claims.ExpiresAt != nil {
+		cred.expiry = claims.ExpiresAt.Add(-tokenExpiryMargin)
+	} else {
+		// Assume this never expires
+		cred.expiry = time.Date(3000, time.January, 1, 0, 0, 0, 0, time.UTC)
+	}
+	return cred.token, nil
+}
+
+func (cred *commandCredProvider) RequireTransportSecurity() bool {
+	return false // Allow these to be provided over an insecure channel; this facilitates e.g. service meshes like Istio.
 }

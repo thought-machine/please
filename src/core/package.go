@@ -2,10 +2,8 @@ package core
 
 import (
 	"fmt"
-	"maps"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 
@@ -26,31 +24,52 @@ type Package struct {
 	SubrepoName string
 	// Filename of the build file that defined this package
 	Filename string
-	// Subincluded build defs files that this package imported
-	Subincludes []BuildLabel
 	// If the package is in a subrepo, this is the subrepo it belongs to. It's nil if not.
 	Subrepo *Subrepo
 	// Targets contained within the package
 	targets map[string]*BuildTarget
 	// Set of output files from rules.
 	Outputs map[string]*BuildTarget
+	// Includes metadata from parsing the package BUILD file.
+	Metadata PackageMetadata
 	// Protects access to above
 	mutex sync.RWMutex
 }
 
-// NewPackage constructs a new package with the given name.
-func NewPackage(name string) *Package {
-	return NewPackageSubrepo(name, "")
+// PackageOptions is a functional option type for configuring a new Package.
+type PackageOptions func(*Package)
+
+// WithPackageSubrepo returns a PackageOptions that sets the subrepo name for a new Package.
+func WithPackageSubrepo(name string) PackageOptions {
+	return func(p *Package) {
+		p.SubrepoName = name
+	}
 }
 
-// NewPackageSubrepo constructs a new package with the given name and subrepo.
-func NewPackageSubrepo(name, subrepo string) *Package {
-	return &Package{
-		Name:        name,
-		SubrepoName: subrepo,
-		targets:     map[string]*BuildTarget{},
-		Outputs:     map[string]*BuildTarget{},
+// WithPackageMetadata returns a PackageOptions that enables tracking of
+// metadata (like statement positions and subinclude mappings) for the Package.
+// This is required for features like 'plz export'.
+func WithPackageMetadata() PackageOptions {
+	return func(p *Package) {
+		p.Metadata = newPackageMetadata()
 	}
+}
+
+// NewPackage constructs a new package with the given name, and enables additional features
+// given the PackageOptions provided.
+func NewPackage(name string, options ...PackageOptions) *Package {
+	pkg := &Package{
+		Name:    name,
+		targets: map[string]*BuildTarget{},
+		Outputs: map[string]*BuildTarget{},
+		// Defaults to noop to avoid storing metadata for most operations
+		Metadata: newNoopPackageMetadata(),
+	}
+
+	for _, option := range options {
+		option(pkg)
+	}
+	return pkg
 }
 
 // Target returns the target with the given name, or nil if this package doesn't have one.
@@ -94,38 +113,6 @@ func (pkg *Package) NumTargets() int {
 	pkg.mutex.Lock()
 	defer pkg.mutex.Unlock()
 	return len(pkg.targets)
-}
-
-// RegisterSubinclude adds a new subinclude to this package, guaranteeing uniqueness.
-func (pkg *Package) RegisterSubinclude(label BuildLabel) {
-	if !pkg.HasSubinclude(label) {
-		pkg.Subincludes = append(pkg.Subincludes, label)
-	}
-}
-
-// AllSubincludes returns the full set of subincludes needed for this package, including transitive subincludes
-func (pkg *Package) AllSubincludes(graph *BuildGraph) []BuildLabel {
-	includes := make(labelSet, len(pkg.Subincludes))
-
-	for _, s := range pkg.Subincludes {
-		for _, inc := range append(graph.TransitiveSubincludes(s), s) {
-			includes.add(inc)
-		}
-	}
-
-	ret := slices.Collect(maps.Keys(includes))
-	sort.Sort(BuildLabels(ret))
-	return ret
-}
-
-// HasSubinclude returns true if the package has subincluded the given label.
-func (pkg *Package) HasSubinclude(label BuildLabel) bool {
-	for _, l := range pkg.Subincludes {
-		if l == label {
-			return true
-		}
-	}
-	return false
 }
 
 // SubrepoArchName returns a subrepo name, modified for the architecture of this package if it's not the host.
@@ -178,14 +165,14 @@ func (pkg *Package) MustRegisterOutput(state *BuildState, fileName string, targe
 // AllChildren returns all child targets of the given one.
 // The given target is included as well.
 func (pkg *Package) AllChildren(target *BuildTarget) []*BuildTarget {
-	ret := BuildTargets{}
+	ret := []*BuildTarget{}
 	parent := target.Label.Parent()
 	for _, t := range pkg.targets {
 		if t.Label.Parent() == parent {
 			ret = append(ret, t)
 		}
 	}
-	sort.Sort(ret)
+	slices.SortFunc(ret, compareTargets)
 	return ret
 }
 
@@ -254,9 +241,9 @@ func FindOwningPackage(state *BuildState, file string) BuildLabel {
 	return BuildLabel{PackageName: "", Name: "all"}
 }
 
-// suggestTargets suggests the targets in the given package that might be misspellings of
+// SuggestTargets suggests the targets in the given package that might be misspellings of
 // the requested one.
-func suggestTargets(pkg *Package, label, dependent BuildLabel) string {
+func (pkg *Package) SuggestTargets(label, dependent BuildLabel) string {
 	if pkg == nil {
 		return ""
 	}

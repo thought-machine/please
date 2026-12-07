@@ -1,7 +1,9 @@
 package cli
 
 import (
-	"sort"
+	"cmp"
+	"slices"
+	"strings"
 
 	"github.com/texttheater/golang-levenshtein/levenshtein"
 )
@@ -16,7 +18,7 @@ func Suggest(needle string, haystack []string, maxSuggestionDistance int) []stri
 			options = append(options, suggestion{s: straw, dist: distance})
 		}
 	}
-	sort.Slice(options, func(i, j int) bool { return options[i].dist < options[j].dist })
+	slices.SortFunc(options, func(a, b suggestion) int { return cmp.Compare(a.dist, b.dist) })
 	ret := make([]string, len(options))
 	for i, o := range options {
 		ret[i] = o.s
@@ -32,18 +34,20 @@ func PrettyPrintSuggestion(needle string, haystack []string, maxSuggestionDistan
 		return ""
 	}
 	// Obviously there's now more code to pretty-print the suggestions than to do the calculation...
-	msg := "\nMaybe you meant "
+	var msgBuilder strings.Builder
+	msgBuilder.WriteString("\nMaybe you meant ")
 	for i, o := range options {
 		if i > 0 {
 			if i < len(options)-1 {
-				msg += " , " // Leave a space before the comma so you can select them without getting the question mark
+				msgBuilder.WriteString(" , ") // Leave a space before the comma so you can select them without getting the question mark
 			} else {
-				msg += " or "
+				msgBuilder.WriteString(" or ")
 			}
 		}
-		msg += o
+		msgBuilder.WriteString(o)
 	}
-	return msg + " ?" // Leave a space so you can select them without getting the question mark
+	msgBuilder.WriteString(" ?") // Leave a space so you can select them without getting the question mark
+	return msgBuilder.String()
 }
 
 type suggestion struct {

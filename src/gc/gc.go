@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -79,8 +80,8 @@ func targetsToRemove(graph *core.BuildGraph, filter, targets, targetsToKeep []co
 		}
 	}
 	// Any registered subincludes also count.
-	for _, pkg := range graph.PackageMap() {
-		for _, subinclude := range pkg.Subincludes {
+	for pkg := range graph.AllPackages() {
+		for subinclude := range graph.AllSubincludes(pkg.Label()) {
 			log.Debug("GC root: %s", subinclude)
 			addTarget(graph, keepTargets, graph.TargetOrDie(subinclude))
 		}
@@ -89,7 +90,7 @@ func targetsToRemove(graph *core.BuildGraph, filter, targets, targetsToKeep []co
 	for _, target := range targets {
 		if target.IsAllSubpackages() {
 			// For slightly awkward reasons these can't be handled outside :(
-			for _, pkg := range graph.PackageMap() {
+			for pkg := range graph.AllPackages() {
 				if pkg.IsIncludedIn(target) {
 					for _, target := range pkg.AllTargets() {
 						log.Debug("GC root: %s", target.Label)
@@ -140,7 +141,7 @@ func targetsToRemove(graph *core.BuildGraph, filter, targets, targetsToKeep []co
 			}
 		}
 	}
-	sort.Sort(ret)
+	slices.SortFunc(ret, core.BuildLabel.Compare)
 	sort.Strings(retSrcs)
 	log.Notice("%d targets to remove", len(ret))
 	log.Notice("%d sources to remove", len(retSrcs))
@@ -167,13 +168,15 @@ func addTarget(graph *core.BuildGraph, m targetMap, target *core.BuildTarget) {
 	}
 	log.Debug("  %s", target.Label)
 	m[target] = true
-	for _, dep := range target.DeclaredDependencies() {
+	for dep := range target.DeclaredDependencies() {
 		addTarget(graph, m, graph.Target(dep))
 	}
-	for _, dep := range target.Dependencies() {
+	// As above, anything we can't resolve is simply skipped.
+	deps, _ := target.Dependencies(graph)
+	for _, dep := range deps {
 		addTarget(graph, m, dep)
 	}
-	if target.Subrepo != nil && target.Subrepo.Target != nil {
+	if target.Subrepo.IsExternal() {
 		addTarget(graph, m, target.Subrepo.Target)
 	}
 }
@@ -199,7 +202,7 @@ func anyInclude(labels []core.BuildLabel, label core.BuildLabel) bool {
 // it will return //src/test:test for //src/test:container_test.
 func publicDependencies(graph *core.BuildGraph, target *core.BuildTarget) []*core.BuildTarget {
 	ret := []*core.BuildTarget{}
-	for _, dep := range target.DeclaredDependencies() {
+	for dep := range target.DeclaredDependencies() {
 		if depTarget := graph.Target(dep); depTarget != nil {
 			if depTarget.Label.Parent() == target.Label.Parent() {
 				ret = append(ret, publicDependencies(graph, depTarget)...)
@@ -208,7 +211,7 @@ func publicDependencies(graph *core.BuildGraph, target *core.BuildTarget) []*cor
 			}
 		}
 	}
-	if target.Subrepo != nil && target.Subrepo.Target != nil {
+	if target.Subrepo.IsExternal() {
 		ret = append(ret, target.Subrepo.Target)
 	}
 	return ret
@@ -216,7 +219,7 @@ func publicDependencies(graph *core.BuildGraph, target *core.BuildTarget) []*cor
 
 // RewriteFile rewrites a BUILD file to exclude a set of targets.
 func RewriteFile(state *core.BuildState, filename string, targets []string) error {
-	p := asp.NewParser(state)
+	p := asp.NewParser(state, nil)
 	stmts, err := p.ParseFileOnly(filename)
 	if err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	pb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"github.com/bazelbuild/remote-apis/build/bazel/semver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -60,6 +61,46 @@ func TestExecuteBuild(t *testing.T) {
 	assert.Equal(t, []byte("hello\n"), metadata.Stdout)
 }
 
+func TestDownloadLogsProgress(t *testing.T) {
+	c := newClientInstance("mock")
+	defer server.Reset()
+
+	content := []byte("this is the content of the output")
+	contentDigest := digest.NewFromBlob(content)
+	server.blobs[contentDigest.Hash] = content
+	server.mockActionResult = &pb.ActionResult{
+		OutputFiles: []*pb.OutputFile{{Path: "out.txt", Digest: contentDigest.ToProto()}},
+		ExitCode:    0,
+		ExecutionMetadata: &pb.ExecutedActionMetadata{
+			Worker:                      "kev",
+			QueuedTimestamp:             timestamppb.Now(),
+			ExecutionStartTimestamp:     timestamppb.Now(),
+			ExecutionCompletedTimestamp: timestamppb.Now(),
+		},
+	}
+
+	target := core.NewBuildTarget(core.BuildLabel{PackageName: "package", Name: "download_progress"})
+	target.AddOutput("out.txt")
+	target.Command = "echo hello > $OUT"
+	c.state.Graph.AddTarget(target)
+	_, err := c.Build(target)
+	require.NoError(t, err)
+
+	results := c.state.Results()
+	require.NoError(t, c.Download(target))
+	// A second download is a no-op so shouldn't report anything else.
+	require.NoError(t, c.Download(target))
+	c.state.CloseResults()
+
+	var statuses []core.BuildResultStatus
+	for result := range results {
+		assert.Equal(t, target.Label, result.Label)
+		statuses = append(statuses, result.Status)
+	}
+	assert.Equal(t, []core.BuildResultStatus{core.TargetBuilding, core.TargetBuilt}, statuses)
+	assert.True(t, fs.FileExists(filepath.Join(target.OutDir(), "out.txt")))
+}
+
 type postBuildFunction func(*core.BuildTarget, string) error //nolint:unused
 
 //nolint:unused
@@ -83,19 +124,92 @@ func TestExecutePostBuildFunction(t *testing.T) {
 	})
 	_, err := c.Build(target)
 	assert.NoError(t, err)
-	assert.Equal(t, []string{"somefile"}, target.Outputs())
+	assert.Equal(t, []string{"somefile"}, target.Outputs(c.state.Graph))
+}
+
+func newRemoteFileTarget(name string) *core.BuildTarget {
+	target := core.NewBuildTarget(core.BuildLabel{PackageName: "package", Name: name})
+	target.IsRemoteFile = true
+	target.AddSource(core.URLLabel("https://get.please.build/linux_amd64/14.2.0/" + name + ".tar.gz"))
+	target.AddOutput(name + ".tar.gz")
+	target.Hashes = []string{"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+	target.BuildTimeout = time.Minute
+	return target
+}
+
+// useTempMetadataStore points the client's local metadata store at a fresh directory so tests don't see
+// results stored by previous runs.
+func useTempMetadataStore(t *testing.T, c *Client) {
+	t.Helper()
+	c.mdStore = &directoryMetadataStore{
+		instance:      c.state.Config.Remote.Instance,
+		directory:     t.TempDir(),
+		cacheDuration: time.Hour,
+	}
 }
 
 func TestExecuteFetch(t *testing.T) {
 	c := newClient()
-	target := core.NewBuildTarget(core.BuildLabel{PackageName: "package", Name: "remote1"})
-	target.IsRemoteFile = true
-	target.AddSource(core.URLLabel("https://get.please.build/linux_amd64/14.2.0/please_14.2.0.tar.gz"))
-	target.AddOutput("please_14.2.0.tar.gz")
-	target.Hashes = []string{"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
-	target.BuildTimeout = time.Minute
+	useTempMetadataStore(t, c)
+	server.calls.Reset()
+	target := newRemoteFileTarget("remote1")
+	c.state.Graph.AddTarget(target)
 	_, err := c.Build(target)
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, server.calls.FetchBlob.Load())
+	assert.Zero(t, server.calls.GetActionResult.Load(), "should not look up any action results")
+	assert.Zero(t, server.calls.UpdateActionResult.Load(), "should not write any action results")
+	assert.Zero(t, server.calls.Execute.Load(), "should not execute anything")
+	require.NoError(t, c.Download(target))
+	assertFileContent(t, filepath.Join(target.OutDir(), "remote1.tar.gz"), []byte("abc"))
+
+	// A second build should be satisfied from the local metadata store without contacting the server.
+	c2 := newClient()
+	c2.mdStore = c.mdStore
+	_, err = c2.Build(target)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, server.calls.FetchBlob.Load(), "should not fetch again")
+	assert.Zero(t, server.calls.GetActionResult.Load(), "should not look up any action results")
+}
+
+func TestExecuteFetchUnverified(t *testing.T) {
+	c := newClient()
+	useTempMetadataStore(t, c)
+	server.calls.Reset()
+	target := newRemoteFileTarget("remote2")
+	c.state.Graph.AddTarget(target)
+	c.state.NeedHashesOnly = true
+	c.state.AddOriginalTarget(target.Label)
+	_, err := c.Build(target)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, server.calls.FetchBlob.Load())
+
+	// This wasn't verified against the hashes so shouldn't be stored for a later build to use.
+	c2 := newClient()
+	c2.mdStore = c.mdStore
+	_, err = c2.Build(target)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, server.calls.FetchBlob.Load(), "should fetch again")
+}
+
+func TestBuildTextFile(t *testing.T) {
+	c := newClient()
+	server.calls.Reset()
+	target := core.NewBuildTarget(core.BuildLabel{PackageName: "package", Name: "text_file"})
+	target.IsTextFile = true
+	target.FileContent = "this is a text file"
+	target.AddOutput("text_file.txt")
+	target.BuildTimeout = time.Minute
+	c.state.Graph.AddTarget(target)
+	_, err := c.Build(target)
+	require.NoError(t, err)
+	assert.Zero(t, server.calls.GetActionResult.Load(), "should not look up any action results")
+	assert.Zero(t, server.calls.UpdateActionResult.Load(), "should not write any action results")
+	assert.Zero(t, server.calls.Execute.Load(), "should not execute anything")
+	dg := digest.NewFromBlob([]byte("this is a text file"))
+	assert.Equal(t, []byte("this is a text file"), server.blobs[dg.Hash], "content should be uploaded to the CAS")
+	require.NoError(t, c.Download(target))
+	assertFileContent(t, filepath.Join(target.OutDir(), "text_file.txt"), []byte("this is a text file"))
 }
 
 func TestExecuteTest(t *testing.T) {
@@ -255,7 +369,7 @@ func TestOutDirsSetOutsOnTarget(t *testing.T) {
 		Name:        "out_dir_target",
 	})
 
-	c.state.AddOriginalTarget(outDirTarget.Label, true)
+	c.state.AddOriginalTarget(outDirTarget.Label)
 	c.state.OutputDownload = core.OriginalOutputDownload
 	require.True(t, c.state.ShouldDownload(outDirTarget))
 
@@ -265,10 +379,13 @@ func TestOutDirsSetOutsOnTarget(t *testing.T) {
 	c.state.Graph.AddTarget(outDirTarget)
 	_, err := c.Build(outDirTarget)
 	require.NoError(t, err)
+	// Build does not download anything itself; src/build does that once any post-build
+	// function has had its chance to alter the outputs.
+	require.NoError(t, c.Download(outDirTarget))
 
-	assert.Len(t, outDirTarget.Outputs(), 2)
-	assert.ElementsMatch(t, []string{"foo.txt", "bar.txt"}, outDirTarget.Outputs())
-	for _, out := range outDirTarget.Outputs() {
+	assert.Len(t, outDirTarget.Outputs(c.state.Graph), 2)
+	assert.ElementsMatch(t, []string{"foo.txt", "bar.txt"}, outDirTarget.Outputs(c.state.Graph))
+	for _, out := range outDirTarget.Outputs(c.state.Graph) {
 		assert.True(t, fs.FileExists(filepath.Join(outDirTarget.OutDir(), out)), "output %s doesn't exist in target out folder", out)
 	}
 }
@@ -327,7 +444,7 @@ func TestTargetPlatform(t *testing.T) {
 				Value: "linux",
 			},
 		},
-	}, cmd.Platform) //nolint:staticcheck
+	}, cmd.Platform)
 
 	target.Labels = []string{"remote-platform-property:size=chomky"}
 	cmd, err = c.buildCommand(target, &pb.Directory{}, false, false, false, 0)
@@ -343,7 +460,7 @@ func TestTargetPlatform(t *testing.T) {
 				Value: "linux",
 			},
 		},
-	}, cmd.Platform) //nolint:staticcheck
+	}, cmd.Platform)
 }
 
 // Store is a small hack that stores a target's outputs for testing only.
@@ -352,4 +469,168 @@ func (c *Client) Store(target *core.BuildTarget) error {
 		return err
 	}
 	return c.uploadLocalTarget(target)
+}
+
+func TestBuildTestCommand(t *testing.T) {
+	c := newClientInstance("test")
+	state := c.state
+	state.TestArgs = []string{"--foo", "--bar"}
+
+	target := core.NewBuildTarget(core.BuildLabel{PackageName: "package", Name: "target_placeholder"})
+	target.AddOutput("remote_test")
+	target.Test = &core.TestFields{
+		Timeout:         time.Minute,
+		Command:         "$TEST __TEST_ARGS__ 2>&1",
+		ArgsPlaceholder: "__TEST_ARGS__",
+	}
+	target.IsBinary = true
+
+	cmd, err := c.buildTestCommand(state, target, 1)
+	assert.NoError(t, err)
+
+	assert.True(t,
+		strings.HasSuffix(cmd.Arguments[len(cmd.Arguments)-1], "$TEST --foo --bar 2>&1"),
+		`expected suffix "$TEST --foo --bar 2>&1" on %q`, cmd.Arguments[len(cmd.Arguments)-1],
+	)
+}
+
+func TestNegotiateAPIVersion(t *testing.T) {
+	v := func(major, minor int32) *semver.SemVer {
+		return &semver.SemVer{Major: major, Minor: minor}
+	}
+	tests := []struct {
+		name                    string
+		deprecated, low, high   *semver.SemVer
+		expected                *semver.SemVer
+		expectDeprecated, fails bool
+	}{
+		{name: "please-servers mettle", low: v(2, 0), high: v(2, 1), expected: v(2, 1)},
+		{name: "please-servers flair", low: v(2, 0), high: v(2, 3), expected: v(2, 3)},
+		{name: "Buildbarn", deprecated: v(2, 2), low: v(2, 3), high: v(2, 12), expected: v(2, 12)},
+		{name: "newer than us", low: v(2, 3), high: v(2, 20), expected: v(2, 12)},
+		{name: "only deprecated overlap", deprecated: v(2, 0), low: v(2, 13), high: v(2, 14), expected: v(2, 12), expectDeprecated: true},
+		{name: "too old", low: v(2, 0), high: v(2, 0), fails: true},
+		{name: "too new", deprecated: v(2, 13), low: v(2, 14), high: v(3, 0), fails: true},
+		{name: "unset", fails: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			version, deprecated, err := negotiateAPIVersion(&pb.ServerCapabilities{
+				DeprecatedApiVersion: test.deprecated,
+				LowApiVersion:        test.low,
+				HighApiVersion:       test.high,
+			})
+			if test.fails {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, printVer(test.expected), printVer(version))
+			assert.Equal(t, test.expectDeprecated, deprecated)
+		})
+	}
+}
+
+func TestOutputSymlinks(t *testing.T) {
+	link := &pb.OutputSymlink{Path: "link", Target: "file"}
+	dirLink := &pb.OutputSymlink{Path: "dirlink", Target: "dir"}
+	// A 2.1+ server only populates output_symlinks
+	assert.Equal(t, []*pb.OutputSymlink{link, dirLink}, outputSymlinks(&pb.ActionResult{
+		OutputSymlinks: []*pb.OutputSymlink{link, dirLink},
+	}))
+	// One compatible with 2.0 populates both, which shouldn't be duplicated
+	assert.Equal(t, []*pb.OutputSymlink{link, dirLink}, outputSymlinks(&pb.ActionResult{
+		OutputSymlinks:          []*pb.OutputSymlink{link, dirLink},
+		OutputFileSymlinks:      []*pb.OutputSymlink{link},
+		OutputDirectorySymlinks: []*pb.OutputSymlink{dirLink},
+	}))
+	// A 2.0 server only populates the deprecated fields
+	assert.Equal(t, []*pb.OutputSymlink{link, dirLink}, outputSymlinks(&pb.ActionResult{
+		OutputFileSymlinks:      []*pb.OutputSymlink{link},
+		OutputDirectorySymlinks: []*pb.OutputSymlink{dirLink},
+	}))
+}
+
+func TestSDKActionResult(t *testing.T) {
+	link := &pb.OutputSymlink{Path: "link", Target: "file"}
+	ar := &pb.ActionResult{OutputSymlinks: []*pb.OutputSymlink{link}}
+	sdkAR := sdkActionResult(ar)
+	assert.Equal(t, []*pb.OutputSymlink{link}, sdkAR.OutputFileSymlinks)
+	assert.Empty(t, ar.OutputFileSymlinks, "original action result should not be modified")
+	// If the deprecated fields are already populated, it should be left alone.
+	ar = &pb.ActionResult{OutputSymlinks: []*pb.OutputSymlink{link}, OutputFileSymlinks: []*pb.OutputSymlink{link}}
+	assert.Same(t, ar, sdkActionResult(ar))
+}
+
+// TestOutputSymlinksDownloaded builds a target against a server that only populates output_symlinks
+// (as Buildbarn does) and checks that we record and download the symlink.
+func TestOutputSymlinksDownloaded(t *testing.T) {
+	defer server.Reset()
+	c := newClientInstance("mock")
+
+	content := []byte("this is the content of the real file")
+	contentDigest := digest.NewFromBlob(content)
+	server.blobs[contentDigest.Hash] = content
+	server.mockActionResult = &pb.ActionResult{
+		OutputFiles:    []*pb.OutputFile{{Path: "real.txt", Digest: contentDigest.ToProto()}},
+		OutputSymlinks: []*pb.OutputSymlink{{Path: "link.txt", Target: "real.txt"}},
+		ExecutionMetadata: &pb.ExecutedActionMetadata{
+			Worker:                      "kev",
+			QueuedTimestamp:             timestamppb.Now(),
+			ExecutionStartTimestamp:     timestamppb.Now(),
+			ExecutionCompletedTimestamp: timestamppb.Now(),
+		},
+	}
+
+	target := core.NewBuildTarget(core.BuildLabel{PackageName: "package", Name: "symlink_target"})
+	target.AddOutput("real.txt")
+	target.AddOutput("link.txt")
+	target.Command = "echo hello > real.txt && ln -s real.txt link.txt"
+	c.state.AddOriginalTarget(target.Label)
+	c.state.OutputDownload = core.OriginalOutputDownload
+	c.state.Graph.AddTarget(target)
+	_, err := c.Build(target)
+	require.NoError(t, err)
+	require.NoError(t, c.Download(target))
+
+	outs := c.targetOutputs(target.Label)
+	require.NotNil(t, outs)
+	require.Len(t, outs.Symlinks, 1)
+	assert.Equal(t, "link.txt", outs.Symlinks[0].Name)
+	assert.Equal(t, "real.txt", outs.Symlinks[0].Target)
+
+	dest, err := os.Readlink(filepath.Join(target.OutDir(), "link.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "real.txt", dest)
+}
+
+// TestCommandPlatformMatchesAction checks that every kind of Command we build requests the same
+// platform as its Action (which is what servers on REAPI 2.2+ actually use).
+func TestCommandPlatformMatchesAction(t *testing.T) {
+	c := newClientInstance("platform_match_test")
+	require.NoError(t, c.CheckInitialised())
+	target := core.NewBuildTarget(core.BuildLabel{PackageName: "package", Name: "platform_target"})
+	target.AddOutput("out")
+	target.Labels = []string{"remote-platform-property:size=chomky"}
+	target.Test = &core.TestFields{Timeout: time.Minute, Command: "$TEST"}
+	target.IsBinary = true
+	expected := &pb.Platform{
+		Properties: []*pb.Platform_Property{
+			{Name: "size", Value: "chomky"},
+			{Name: "OSFamily", Value: "linux"},
+		},
+	}
+	require.Equal(t, expected, c.targetPlatformProperties(target), "Action platform should include target and config properties")
+
+	buildCmd, err := c.buildCommand(target, &pb.Directory{}, false, false, false, 0)
+	require.NoError(t, err)
+	assert.Equal(t, expected, buildCmd.Platform)
+
+	testCmd, err := c.buildCommand(target, &pb.Directory{}, true, false, false, 1)
+	require.NoError(t, err)
+	assert.Equal(t, expected, testCmd.Platform)
+
+	runCmd, err := c.buildCommand(target, &pb.Directory{}, false, true, false, 0)
+	require.NoError(t, err)
+	assert.Equal(t, expected, runCmd.Platform)
 }

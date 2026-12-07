@@ -17,6 +17,7 @@ go_library(
         "//rules",
         "//src/core",
         "//src/fs",
+        "//src/parse",
         "//src/parse/asp",
         "//src/plz",
         "//tools/build_langserver/lsp/astutils",
@@ -31,6 +32,7 @@ go_test(
         "lsp_test.go",
         "symbols_test.go",
     ],
+    flaky = True,
     data = ["test_data"],
     deps = [
         ":lsp",

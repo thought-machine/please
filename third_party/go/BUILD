@@ -5,14 +5,14 @@ package(default_visibility = ["PUBLIC"])
 go_toolchain(
     name = "toolchain",
     hashes = [
-        "addbfce2056744962e2d7436313ab93486660cf7a2e066d171b9d6f2da7c7abe",  # go1.24.1.darwin-amd64.tar.gz
-        "295581b5619acc92f5106e5bcb05c51869337eb19742fdfa6c8346c18e78ff88",  # go1.24.1.darwin-arm64.tar.gz
-        "47d7de8bb64d5c3ee7b6723aa62d5ecb11e3568ef2249bbe1d4bbd432d37c00c",  # go1.24.1.freebsd-amd64.tar.gz
-        "cb2396bae64183cdccf81a9a6df0aea3bce9511fc21469fb89a0c00470088073",  # go1.24.1.linux-amd64.tar.gz
-        "8df5750ffc0281017fb6070fba450f5d22b600a02081dceef47966ffaf36a3af",  # go1.24.1.linux-arm64.tar.gz
+        "b6f8e931e4ab497fcde6da8ae4499a58f9d258e55c8a80824a516eae5950a750",  # go1.27.3.darwin-amd64.tar.gz
+        "dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2",  # go1.27.3.darwin-arm64.tar.gz
+        "c15c88d07d6b2d2db5df7b65d9b9c73d631ac4e787da04e2bef2a5b6952c2cbb",  # go1.27.3.freebsd-amd64.tar.gz
+        "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40",  # go1.27.3.linux-amd64.tar.gz
+        "a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49",  # go1.27.3.linux-arm64.tar.gz
     ],
     install_std = False,
-    version = "1.24.1",
+    version = "1.27.3",
 )
 
 go_stdlib(
@@ -35,12 +35,12 @@ go_repo(
 
 go_repo(
     module = "golang.org/x/text",
-    version = "v0.21.0",
+    version = "v0.43.0",
 )
 
 go_repo(
     module = "golang.org/x/tools",
-    version = "v0.21.1-0.20240508182429-e35e4ccd0d2d",
+    version = "v0.51.0",
 )
 
 go_repo(
@@ -61,7 +61,7 @@ go_repo(
 
 go_repo(
     module = "github.com/shirou/gopsutil/v3",
-    version = "v3.24.2",
+    version = "v3.24.5",
 )
 
 go_repo(
@@ -76,12 +76,12 @@ go_repo(
 
 go_repo(
     module = "github.com/Masterminds/semver/v3",
-    version = "v3.2.1",
+    version = "v3.5.0",
 )
 
 go_repo(
     module = "github.com/stretchr/testify",
-    version = "v1.9.0",
+    version = "v1.12.1",
 )
 
 go_repo(
@@ -96,7 +96,7 @@ go_repo(
 
 go_repo(
     module = "github.com/klauspost/compress",
-    version = "v1.17.7",
+    version = "v1.19.0",
 )
 
 go_repo(
@@ -111,17 +111,17 @@ go_repo(
 
 go_repo(
     module = "github.com/ProtonMail/go-crypto",
-    version = "v0.0.0-20210920135941-2c5829bbf927",
+    version = "v1.4.1",
 )
 
 go_repo(
     module = "golang.org/x/net",
-    version = "v0.33.0",
+    version = "v0.61.0",
 )
 
 go_repo(
     module = "github.com/prometheus/client_model",
-    version = "v0.6.0",
+    version = "v0.6.2",
 )
 
 go_repo(
@@ -131,12 +131,12 @@ go_repo(
 
 go_repo(
     module = "github.com/zeebo/blake3",
-    version = "v0.2.3",
+    version = "v0.2.4",
 )
 
 go_repo(
     module = "github.com/thought-machine/go-flags",
-    version = "v1.6.3",
+    version = "v1.7.0",
 )
 
 go_repo(
@@ -146,7 +146,7 @@ go_repo(
 
 go_repo(
     module = "golang.org/x/oauth2",
-    version = "v0.18.0",
+    version = "v0.36.0",
 )
 
 go_repo(
@@ -161,17 +161,12 @@ go_repo(
 
 go_repo(
     module = "google.golang.org/genproto",
-    version = "v0.0.0-20240304212257-790db918fca8",
-)
-
-go_repo(
-    module = "github.com/djherbis/atime",
-    version = "v1.1.0",
+    version = "v0.0.0-20260706201446-f0a921348800",
 )
 
 go_repo(
     module = "github.com/hashicorp/go-retryablehttp",
-    version = "v0.7.7",
+    version = "v0.7.8",
 )
 
 go_repo(
@@ -186,32 +181,32 @@ go_repo(
 
 go_repo(
     module = "github.com/tklauser/go-sysconf",
-    version = "v0.3.13",
+    version = "v0.4.0",
 )
 
 go_repo(
     module = "github.com/ulikunitz/xz",
-    version = "v0.5.11",
+    version = "v0.5.15",
 )
 
 go_repo(
     module = "github.com/google/go-containerregistry",
-    version = "v0.19.0",
+    version = "v0.21.7",
 )
 
 go_repo(
     module = "github.com/tklauser/numcpus",
-    version = "v0.7.0",
+    version = "v0.12.0",
 )
 
 go_repo(
     module = "github.com/prometheus/client_golang",
-    version = "v1.19.0",
+    version = "v1.23.2",
 )
 
 go_repo(
     module = "golang.org/x/term",
-    version = "v0.27.0",
+    version = "v0.47.0",
 )
 
 go_repo(
@@ -236,7 +231,7 @@ go_repo(
 
 go_repo(
     module = "github.com/sigstore/sigstore",
-    version = "v1.8.2",
+    version = "v1.10.8",
 )
 
 go_repo(
@@ -251,7 +246,7 @@ go_repo(
 
 go_repo(
     module = "github.com/googleapis/gax-go/v2",
-    version = "v2.12.2",
+    version = "v2.23.0",
 )
 
 go_repo(
@@ -271,7 +266,7 @@ go_repo(
 
 go_repo(
     module = "golang.org/x/sync",
-    version = "v0.10.0",
+    version = "v0.24.0",
 )
 
 go_repo(
@@ -286,7 +281,7 @@ go_repo(
 
 go_repo(
     module = "github.com/googleapis/enterprise-certificate-proxy",
-    version = "v0.3.2",
+    version = "v0.3.18",
 )
 
 go_repo(
@@ -296,12 +291,12 @@ go_repo(
 
 go_repo(
     module = "cloud.google.com/go",
-    version = "v0.65.0",
+    version = "v0.123.0",
 )
 
 go_repo(
     module = "cloud.google.com/go/compute/metadata",
-    version = "v0.2.3",
+    version = "v0.9.0",
 )
 
 go_repo(
@@ -315,23 +310,18 @@ go_repo(
 )
 
 go_repo(
-    module = "github.com/karrick/godirwalk",
-    version = "v1.17.0",
-)
-
-go_repo(
     module = "github.com/beorn7/perks",
     version = "v1.0.1",
 )
 
 go_repo(
     module = "github.com/davecgh/go-spew",
-    version = "v1.1.1",
+    version = "v1.1.2-0.20180830191138-d8f796af33cc",
 )
 
 go_repo(
     module = "golang.org/x/sys",
-    version = "v0.28.0",
+    version = "v0.49.0",
 )
 
 go_repo(
@@ -351,12 +341,12 @@ go_repo(
 
 go_repo(
     module = "google.golang.org/grpc",
-    version = "v1.62.1",
+    version = "v1.84.0",
 )
 
 go_repo(
     module = "github.com/sourcegraph/jsonrpc2",
-    version = "v0.2.0",
+    version = "v0.2.1",
 )
 
 go_repo(
@@ -366,7 +356,7 @@ go_repo(
 
 go_repo(
     module = "github.com/cespare/xxhash/v2",
-    version = "v2.2.0",
+    version = "v2.3.0",
 )
 
 go_repo(
@@ -376,7 +366,7 @@ go_repo(
 
 go_repo(
     module = "github.com/klauspost/cpuid/v2",
-    version = "v2.2.7",
+    version = "v2.4.0",
 )
 
 go_repo(
@@ -391,7 +381,7 @@ go_repo(
 
 go_repo(
     module = "github.com/bazelbuild/remote-apis-sdks",
-    version = "v0.0.0-20221114180157-e62cf9b8696a",
+    version = "v0.0.0-20260903234436-d5824b1a2286",
 )
 
 go_repo(
@@ -401,18 +391,18 @@ go_repo(
 
 go_repo(
     module = "golang.org/x/crypto",
-    version = "v0.31.0",
+    version = "v0.58.0",
 )
 
 go_repo(
     module = "google.golang.org/protobuf",
-    version = "v1.33.0",
+    version = "v1.36.12",
 )
 
 go_repo(
     module = "github.com/golang/glog",
     patch = ["glog_disable.patch"],
-    version = "v1.2.4",
+    version = "v1.2.5",
 )
 
 go_repo(
@@ -422,22 +412,22 @@ go_repo(
 
 go_repo(
     module = "github.com/pkg/xattr",
-    version = "v0.4.9",
+    version = "v0.4.12",
 )
 
 go_repo(
     module = "cloud.google.com/go/iam",
-    version = "v1.1.6",
+    version = "v1.11.0",
 )
 
 go_repo(
     module = "go.uber.org/automaxprocs",
-    version = "v1.5.3",
+    version = "v1.6.0",
 )
 
 go_repo(
     module = "github.com/pmezard/go-difflib",
-    version = "v1.0.0",
+    version = "v1.0.1-0.20181226105442-5d4384ee4fb2",
 )
 
 go_repo(
@@ -448,7 +438,7 @@ go_repo(
 
 go_repo(
     module = "github.com/prometheus/common",
-    version = "v0.50.0",
+    version = "v0.70.0",
 )
 
 go_repo(
@@ -458,7 +448,7 @@ go_repo(
 
 go_repo(
     module = "google.golang.org/api",
-    version = "v0.168.0",
+    version = "v0.288.0",
 )
 
 go_repo(
@@ -473,12 +463,12 @@ go_repo(
 
 go_repo(
     module = "cloud.google.com/go/longrunning",
-    version = "v0.5.5",
+    version = "v1.2.0",
 )
 
 go_repo(
     module = "github.com/prometheus/procfs",
-    version = "v0.13.0",
+    version = "v0.21.1",
 )
 
 go_repo(
@@ -503,12 +493,12 @@ go_repo(
 
 go_repo(
     module = "github.com/fsnotify/fsnotify",
-    version = "v1.7.0",
+    version = "v1.10.1",
 )
 
 go_repo(
     module = "github.com/bazelbuild/remote-apis",
-    version = "v0.0.0-20240409135018-1f36c310b28d",
+    version = "v0.0.0-20260331222004-becdd8f9ff81",
 )
 
 go_repo(
@@ -518,28 +508,22 @@ go_repo(
 
 go_repo(
     module = "cloud.google.com/go/kms",
-    version = "v1.15.7",
+    version = "v1.31.0",
 )
 
 go_repo(
     module = "github.com/sourcegraph/go-diff",
-    version = "v0.7.0",
+    version = "v0.8.0",
 )
 
 go_repo(
     module = "golang.org/x/exp",
-    version = "v0.0.0-20240222234643-814bf88cf225",
+    version = "v0.0.0-20260709172345-9ea1abe57597",
 )
 
 go_repo(
     module = "github.com/jstemmer/go-junit-report/v2",
     version = "v2.1.0",
-)
-
-go_repo(
-    licences = ["Apache-2.0"],
-    module = "cloud.google.com/go/compute",
-    version = "v1.25.0",
 )
 
 go_repo(
@@ -555,20 +539,14 @@ go_repo(
 
 go_repo(
     licences = ["Apache-2.0"],
-    module = "google.golang.org/appengine",
-    version = "v1.6.8",
-)
-
-go_repo(
-    licences = ["Apache-2.0"],
     module = "google.golang.org/genproto/googleapis/rpc",
-    version = "v0.0.0-20240304212257-790db918fca8",
+    version = "v0.0.0-20261019180522-ce908d29299b",
 )
 
 go_repo(
     licences = ["MIT"],
     module = "github.com/secure-systems-lab/go-securesystemslib",
-    version = "v0.8.0",
+    version = "v0.11.0",
 )
 
 go_repo(
@@ -580,31 +558,31 @@ go_repo(
 go_repo(
     licences = ["Apache-2.0"],
     module = "google.golang.org/genproto/googleapis/api",
-    version = "v0.0.0-20240304212257-790db918fca8",
+    version = "v0.0.0-20260706201446-f0a921348800",
 )
 
 go_repo(
     licences = ["Apache-2.0"],
     module = "google.golang.org/genproto/googleapis/bytestream",
-    version = "v0.0.0-20240304212257-790db918fca8",
+    version = "v0.0.0-20260706201446-f0a921348800",
 )
 
 go_repo(
     licences = ["Apache-2.0"],
     module = "github.com/sigstore/sigstore/pkg/signature/kms/gcp",
-    version = "v1.8.2",
+    version = "v1.10.8",
 )
 
 go_repo(
     licences = ["MIT"],
     module = "github.com/felixge/httpsnoop",
-    version = "v1.0.4",
+    version = "v1.1.0",
 )
 
 go_repo(
     licences = ["Apache-2.0"],
     module = "github.com/go-logr/logr",
-    version = "v1.4.1",
+    version = "v1.4.4",
 )
 
 go_repo(
@@ -616,55 +594,55 @@ go_repo(
 go_repo(
     licences = ["Apache-2.0"],
     module = "github.com/google/s2a-go",
-    version = "v0.1.7",
+    version = "v0.1.9",
 )
 
 go_repo(
     licences = ["MIT"],
     module = "github.com/jellydator/ttlcache/v3",
-    version = "v3.2.0",
+    version = "v3.4.1",
 )
 
 go_repo(
     licences = ["Apache-2.0"],
     module = "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc",
-    version = "v0.49.0",
+    version = "v0.69.0",
 )
 
 go_repo(
     licences = ["Apache-2.0"],
     module = "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp",
-    version = "v0.49.0",
+    version = "v0.69.0",
 )
 
 go_repo(
     licences = ["Apache-2.0"],
     module = "go.opentelemetry.io/otel",
-    version = "v1.24.0",
+    version = "v1.47.0",
 )
 
 go_repo(
     licences = ["Apache-2.0"],
     module = "go.opentelemetry.io/otel/metric",
-    version = "v1.24.0",
+    version = "v1.47.0",
 )
 
 go_repo(
     licences = ["Apache-2.0"],
     module = "go.opentelemetry.io/otel/trace",
-    version = "v1.24.0",
+    version = "v1.47.0",
 )
 
 go_repo(
     licences = ["BSD-3-Clause"],
     module = "golang.org/x/time",
-    version = "v0.5.0",
+    version = "v0.15.0",
 )
 
 go_repo(
     licences = ["BSD-3-Clause"],
     module = "github.com/lufia/plan9stats",
-    version = "v0.0.0-20240226150601-1dcf7310316a",
+    version = "v0.0.0-20260627054121-477a66015f15",
 )
 
 go_repo(
@@ -676,7 +654,7 @@ go_repo(
 go_repo(
     licences = ["MPL-2.0"],
     module = "github.com/shoenig/go-m1cpu",
-    version = "v0.1.6",
+    version = "v0.2.2",
 )
 
 go_repo(
@@ -689,4 +667,76 @@ go_repo(
     licences = ["Apache-2.0"],
     module = "github.com/grpc-ecosystem/go-grpc-prometheus",
     version = "v1.2.0",
+)
+
+go_repo(
+    licences = ["Apache-2.0"],
+    module = "go.opentelemetry.io/otel/sdk",
+    version = "v1.22.0",
+)
+
+go_repo(
+    licences = ["Apache-2.0"],
+    module = "cloud.google.com/go/auth",
+    version = "v0.21.0",
+)
+
+go_repo(
+    licences = ["Apache-2.0"],
+    module = "cloud.google.com/go/auth/oauth2adapt",
+    version = "v0.2.8",
+)
+
+go_repo(
+    licences = ["BSD-3-Clause"],
+    module = "github.com/cloudflare/circl",
+    version = "v1.6.4",
+)
+
+go_repo(
+    licences = ["BSD-3-Clause"],
+    module = "github.com/munnerz/goautoneg",
+    version = "v0.0.0-20191010083416-a7dc8b61c822",
+)
+
+go_repo(
+    licences = ["Apache-2.0"],
+    module = "github.com/sigstore/protobuf-specs",
+    strip = [
+        "protoc-builder/Dockerfile.go",
+    ],
+    version = "v0.5.1",
+)
+
+go_repo(
+    licences = ["MIT"],
+    module = "github.com/youmark/pkcs8",
+    version = "v0.0.0-20240726163527-a2c0da244d78",
+)
+
+go_repo(
+    licences = ["Apache-2.0"],
+    module = "go.opentelemetry.io/auto/sdk",
+    version = "v1.2.1",
+)
+
+go_repo(
+    licences = [
+        "Apache-2.0",
+        "BSD-3-Clause",
+    ],
+    module = "go.opentelemetry.io/otel/log",
+    version = "v1.47.0",
+)
+
+go_repo(
+    licences = ["MIT"],
+    module = "go.yaml.in/yaml/v3",
+    version = "v3.0.5",
+)
+
+go_repo(
+    licences = ["MIT"],
+    module = "github.com/golang-jwt/jwt/v5",
+    version = "v5.3.1",
 )

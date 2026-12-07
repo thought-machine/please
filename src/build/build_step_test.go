@@ -8,6 +8,7 @@
 package build
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -31,7 +32,7 @@ var cache core.Cache
 func TestBuildTargetWithNoDeps(t *testing.T) {
 	state, target := newState("//package1:target1")
 	target.AddOutput("file1")
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Built, target.State())
 }
@@ -39,7 +40,7 @@ func TestBuildTargetWithNoDeps(t *testing.T) {
 func TestFailedBuildTarget(t *testing.T) {
 	state, target := newState("//package1:target1a")
 	target.Command = "false"
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.Error(t, err)
 }
 
@@ -48,7 +49,7 @@ func TestBuildTargetWhichNeedsRebuilding(t *testing.T) {
 	// because there's no rule hash file.
 	state, target := newState("//package1:target2")
 	target.AddOutput("file2")
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Built, target.State())
 }
@@ -59,7 +60,7 @@ func TestBuildTargetWhichDoesntNeedRebuilding(t *testing.T) {
 	target.AddOutput("file3")
 	StoreTargetMetadata(target, new(core.BuildMetadata))
 	assert.NoError(t, writeRuleHash(state, target))
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Reused, target.State())
 }
@@ -72,7 +73,7 @@ func TestModifiedBuildTargetStillNeedsRebuilding(t *testing.T) {
 	assert.NoError(t, writeRuleHash(state, target))
 	target.Command = "echo -n 'wibble wibble wibble' > $OUT"
 	target.RuleHash = nil // Have to force a reset of this
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Built, target.State())
 }
@@ -83,7 +84,7 @@ func TestSymlinkedOutputs(t *testing.T) {
 	target.AddOutput("file5")
 	target.AddSource(core.FileLabel{File: "src5", Package: "package1"})
 	target.Command = "ln -s $SRC $OUT"
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Built, target.State())
 }
@@ -97,7 +98,7 @@ func TestPreBuildFunction(t *testing.T) {
 		target.Command = "echo 'wibble wibble wibble' > $OUT"
 		return nil
 	})
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Built, target.State())
 }
@@ -111,10 +112,10 @@ func TestPostBuildFunction(t *testing.T) {
 		assert.Equal(t, "wibble wibble wibble", output)
 		return nil
 	})
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Built, target.State())
-	assert.Equal(t, []string{"file7"}, target.Outputs())
+	assert.Equal(t, []string{"file7"}, target.Outputs(state.Graph))
 }
 
 func TestOutputDir(t *testing.T) {
@@ -129,9 +130,9 @@ func TestOutputDir(t *testing.T) {
 
 	state, target := newTarget()
 
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"file7"}, target.Outputs())
+	assert.Equal(t, []string{"file7"}, target.Outputs(state.Graph))
 
 	md, err := loadTargetMetadata(target)
 	require.NoError(t, err)
@@ -141,9 +142,9 @@ func TestOutputDir(t *testing.T) {
 
 	// Run again to load the outputs from the metadata
 	state, target = newTarget()
-	err = buildTarget(state, target, false)
+	err = buildTarget(t.Context(), state, target, false)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"file7"}, target.Outputs())
+	assert.Equal(t, []string{"file7"}, target.Outputs(state.Graph))
 	assert.Equal(t, core.Reused, target.State())
 }
 
@@ -164,9 +165,9 @@ func TestOutputDirDoubleStar(t *testing.T) {
 
 	state, target := newTarget(false)
 
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"foo"}, target.Outputs())
+	assert.Equal(t, []string{"foo"}, target.Outputs(state.Graph))
 
 	md, err := loadTargetMetadata(target)
 	require.NoError(t, err)
@@ -180,9 +181,9 @@ func TestOutputDirDoubleStar(t *testing.T) {
 
 	state, target = newTarget(true)
 
-	err = buildTarget(state, target, false)
+	err = buildTarget(t.Context(), state, target, false)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"foo/file7"}, target.Outputs())
+	assert.Equal(t, []string{"foo/file7"}, target.Outputs(state.Graph))
 
 	info, err = os.Lstat(filepath.Join(target.OutDir(), "foo/file7"))
 	require.NoError(t, err)
@@ -195,7 +196,7 @@ func TestCacheRetrieval(t *testing.T) {
 	target.AddOutput("file8")
 	target.Command = "false" // Will fail if we try to build it.
 	state.Cache = cache
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Cached, target.State())
 }
@@ -213,7 +214,7 @@ func TestPostBuildFunctionAndCache(t *testing.T) {
 		return nil
 	})
 	state.Cache = cache
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Built, target.State())
 	assert.True(t, called)
@@ -233,7 +234,7 @@ func TestPostBuildFunctionAndCache2(t *testing.T) {
 		return nil
 	})
 	state.Cache = cache
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	assert.NoError(t, err)
 	assert.Equal(t, core.Cached, target.State())
 	assert.True(t, called)
@@ -276,7 +277,7 @@ func TestCreatePlzOutGo(t *testing.T) {
 	target.AddLabel("link:plz-out/go/${PKG}/src")
 	target.AddOutput("file1.go")
 	assert.False(t, fs.PathExists("plz-out/go"))
-	assert.NoError(t, buildTarget(state, target, false))
+	assert.NoError(t, buildTarget(t.Context(), state, target, false))
 	assert.True(t, fs.PathExists("plz-out/go/package1/src/file1.go"))
 }
 
@@ -435,7 +436,7 @@ func TestBuildMetadatafileIsCreated(t *testing.T) {
 
 	state, target := newState("//package1:mdtest")
 	target.AddOutput("file1")
-	err := buildTarget(state, target, false)
+	err := buildTarget(t.Context(), state, target, false)
 	require.NoError(t, err)
 	assert.False(t, target.BuildCouldModifyTarget())
 	assert.True(t, fs.FileExists(filepath.Join(target.OutDir(), target.TargetBuildMetadataFileName())))
@@ -447,7 +448,7 @@ func TestBuildMetadatafileIsCreated(t *testing.T) {
 		assert.Equal(t, stdOut, output)
 		return nil
 	})
-	err = buildTarget(state, target, false)
+	err = buildTarget(t.Context(), state, target, false)
 	require.NoError(t, err)
 	assert.True(t, target.BuildCouldModifyTarget())
 	assert.True(t, fs.FileExists(filepath.Join(target.OutDir(), target.TargetBuildMetadataFileName())))
@@ -609,12 +610,8 @@ func (*mockCache) Shutdown()                      {}
 type fakeParser struct {
 }
 
-func (fake *fakeParser) RegisterPreload(core.BuildLabel) error {
-	return nil
-}
-
 // ParseFile stub
-func (fake *fakeParser) ParseFile(pkg *core.Package, label, dependent *core.BuildLabel, mode core.ParseMode, fs iofs.FS, filename string) error {
+func (fake *fakeParser) ParseFile(_ context.Context, pkg *core.Package, label, dependent *core.BuildLabel, fs iofs.FS, filename string) error {
 	return nil
 }
 
@@ -632,17 +629,17 @@ func (fake *fakeParser) NewParser(state *core.BuildState) {
 }
 
 // ParseReader stub
-func (fake *fakeParser) ParseReader(pkg *core.Package, r io.ReadSeeker, label, dependent *core.BuildLabel, mode core.ParseMode) error {
+func (fake *fakeParser) ParseReader(_ context.Context, pkg *core.Package, r io.ReadSeeker, label, dependent *core.BuildLabel) error {
 	return nil
 }
 
 // RunPreBuildFunction stub
-func (fake *fakeParser) RunPreBuildFunction(state *core.BuildState, target *core.BuildTarget) error {
+func (fake *fakeParser) RunPreBuildFunction(_ context.Context, state *core.BuildState, target *core.BuildTarget) error {
 	return target.PreBuildFunction.Call(target)
 }
 
 // RunPostBuildFunction stub
-func (fake *fakeParser) RunPostBuildFunction(state *core.BuildState, target *core.BuildTarget, output string) error {
+func (fake *fakeParser) RunPostBuildFunction(_ context.Context, state *core.BuildState, target *core.BuildTarget, output string) error {
 	return target.PostBuildFunction.Call(target, output)
 }
 

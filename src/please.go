@@ -19,6 +19,7 @@ import (
 	"go.uber.org/automaxprocs/maxprocs"
 
 	"github.com/thought-machine/please/src/assets"
+	"github.com/thought-machine/please/src/audit"
 	"github.com/thought-machine/please/src/build"
 	"github.com/thought-machine/please/src/cache"
 	"github.com/thought-machine/please/src/clean"
@@ -80,6 +81,7 @@ var opts struct {
 		TraceFile         cli.Filepath  `long:"trace_file" description:"File to write Chrome tracing output into"`
 		ShowAllOutput     bool          `long:"show_all_output" description:"Show all output live from all commands. Implies --plain_output."`
 		CompletionScript  bool          `long:"completion_script" description:"Prints the bash / zsh completion script to stdout"`
+		AuditLogDir       string        `long:"audit_log_dir" env:"PLZ_AUDIT_LOG_DIR" default:"" description:"Directory to save audit logs in. Empty string implies audit log not enabled. Not supported for remote execution."`
 	} `group:"Options controlling output & logging"`
 
 	BehaviorFlags struct {
@@ -366,6 +368,11 @@ var opts struct {
 				Targets []core.BuildLabel `positional-arg-name:"targets" description:"Targets to query" required:"true"`
 			} `positional-args:"true" required:"true"`
 		} `command:"revdeps" alias:"reverseDeps" description:"Queries all the reverse dependencies of a target."`
+		RuntimeDeps struct {
+			Args struct {
+				Targets []core.BuildLabel `positional-arg-name:"targets" description:"Targets to query" required:"true"`
+			} `positional-args:"true" required:"true"`
+		} `command:"runtimedeps" description:"Queries all the run-time dependencies of a target."`
 		SomePath struct {
 			Except []core.BuildLabel `long:"except" description:"Targets to exclude from path calculation"`
 			Hidden bool              `long:"hidden" description:"Show hidden targets as well"`
@@ -455,6 +462,17 @@ var opts struct {
 				Options []string `positional-arg-name:"options" description:"Print specific options."`
 			} `positional-args:"true"`
 		} `command:"config" description:"Prints the configuration settings"`
+		Metadata struct {
+			Sources       bool `long:"sources" short:"s" description:"Include target sources in visualization"`
+			Deps          bool `long:"deps" short:"d" description:"Include target dependencies in visualization"`
+			Outputs       bool `long:"outputs" short:"o" description:"Include target outputs in visualization"`
+			All           bool `long:"all" short:"a" description:"Include all details (sources, deps, and outputs)"`
+			AllStatements bool `long:"all_statements" description:"Print all statements in the BUILD file, including those that didn't generate the specified targets"`
+			Hidden        bool `long:"hidden" description:"Show hidden targets"`
+			Args          struct {
+				Targets []core.BuildLabel `positional-arg-name:"targets" description:"Targets or packages to display metadata for" required:"true"`
+			} `positional-args:"true" required:"true"`
+		} `command:"metadata" description:"Prints all metadata (code statements, generated targets and their required subincludes/files) of a package."`
 	} `command:"query" description:"Queries information about the build state"`
 	Generate struct {
 		Gitignore string `long:"update_gitignore" description:"The gitignore file to write the generated sources to"`
@@ -468,13 +486,13 @@ var opts struct {
 // Functions are called after args are parsed and return a POSIX exit code (0 means success).
 var buildFunctions = map[string]func() int{
 	"build": func() int {
-		success, state := runBuild(opts.Build.Args.Targets, true, false, false)
+		success, state := runBuild(opts.Build.Args.Targets, buildOpts{Build: true})
 		if !success || opts.Build.OutDir == "" {
 			return toExitCode(success, state)
 		}
 		for _, label := range state.ExpandOriginalLabels() {
 			target := state.Graph.TargetOrDie((label))
-			for _, out := range target.Outputs() {
+			for _, out := range target.Outputs(state.Graph) {
 				from := filepath.Join(target.OutDir(), out)
 				fm, err := os.Lstat(from)
 				if err != nil {
@@ -492,7 +510,7 @@ var buildFunctions = map[string]func() int{
 		if opts.Hash.Update {
 			opts.BehaviorFlags.NoHashVerification = true
 		}
-		success, state := runBuild(opts.Hash.Args.Targets, true, false, false)
+		success, state := runBuild(opts.Hash.Args.Targets, buildOpts{Build: true})
 		if success {
 			if opts.Hash.Detailed {
 				for _, target := range state.ExpandOriginalLabels() {
@@ -501,6 +519,12 @@ var buildFunctions = map[string]func() int{
 			}
 			if opts.Hash.Update {
 				hashes.RewriteHashes(state, state.ExpandOriginalLabels())
+			} else {
+				// The code above will build the target(s) and unconditionally write to
+				// the cache. If we're not updating the hash, we need to clear the target(s)
+				// from the cache again to ensure that future builds depending on the
+				// target(s) are not able to proceed despite a potentially mismatched hash.
+				clean.Targets(state, state.ExpandOriginalLabels())
 			}
 		}
 		return toExitCode(success, state)
@@ -549,14 +573,14 @@ var buildFunctions = map[string]func() int{
 		return toExitCode(success, state)
 	},
 	"debug": func() int {
-		success, state := runBuild([]core.BuildLabel{opts.Debug.Args.Target}, true, false, false)
+		success, state := runBuild([]core.BuildLabel{opts.Debug.Args.Target}, buildOpts{Build: true})
 		if !success {
 			return toExitCode(success, state)
 		}
 		return debug.Debug(state, opts.Debug.Args.Target, opts.Debug.Args.Args, exec.ConvertEnv(opts.Debug.Env), opts.Debug.Share.Network, opts.Debug.Share.Mount)
 	},
 	"exec": func() int {
-		success, state := runBuild([]core.BuildLabel{opts.Exec.Args.Target.BuildLabel}, true, false, false)
+		success, state := runBuild([]core.BuildLabel{opts.Exec.Args.Target.BuildLabel}, buildOpts{Build: true})
 		if !success {
 			return toExitCode(success, state)
 		}
@@ -587,7 +611,7 @@ var buildFunctions = map[string]func() int{
 		if len(unannotated) == 0 {
 			return 0
 		}
-		success, state := runBuild(unannotated, true, false, false)
+		success, state := runBuild(unannotated, buildOpts{Build: true})
 		if !success {
 			return toExitCode(success, state)
 		}
@@ -601,7 +625,7 @@ var buildFunctions = map[string]func() int{
 		if len(unannotated) == 0 {
 			return 0
 		}
-		success, state := runBuild(unannotated, true, false, false)
+		success, state := runBuild(unannotated, buildOpts{Build: true})
 		if !success {
 			return toExitCode(success, state)
 		}
@@ -611,7 +635,7 @@ var buildFunctions = map[string]func() int{
 		return 0
 	},
 	"run": func() int {
-		if success, state := runBuild([]core.BuildLabel{opts.Run.Args.Target.BuildLabel}, true, false, false); success {
+		if success, state := runBuild([]core.BuildLabel{opts.Run.Args.Target.BuildLabel}, buildOpts{Build: true}); success {
 			var dir string
 			if opts.Run.WD != "" {
 				dir = getAbsolutePath(opts.Run.WD, originalWorkingDirectory)
@@ -635,7 +659,7 @@ var buildFunctions = map[string]func() int{
 		if len(unannotated) == 0 {
 			return 0
 		}
-		if success, state := runBuild(unannotated, true, false, false); success {
+		if success, state := runBuild(unannotated, buildOpts{Build: true}); success {
 			var dir string
 			if opts.Run.WD != "" {
 				dir = getAbsolutePath(opts.Run.WD, originalWorkingDirectory)
@@ -652,7 +676,7 @@ var buildFunctions = map[string]func() int{
 		if len(unannotated) == 0 {
 			return 0
 		}
-		if success, state := runBuild(unannotated, true, false, false); success {
+		if success, state := runBuild(unannotated, buildOpts{Build: true}); success {
 			var dir string
 			if opts.Run.WD != "" {
 				dir = getAbsolutePath(opts.Run.WD, originalWorkingDirectory)
@@ -679,7 +703,7 @@ var buildFunctions = map[string]func() int{
 			}
 			opts.Clean.Args.Targets = core.WholeGraph
 		}
-		if success, state := runBuild(opts.Clean.Args.Targets, false, false, false); success {
+		if success, state := runBuild(opts.Clean.Args.Targets, buildOpts{}); success {
 			clean.Targets(state, state.ExpandOriginalLabels())
 			return 0
 		}
@@ -701,7 +725,7 @@ var buildFunctions = map[string]func() int{
 		return 1
 	},
 	"gc": func() int {
-		success, state := runBuild(core.WholeGraph, false, false, true)
+		success, state := runBuild(core.WholeGraph, buildOpts{IsQuery: true})
 		if success {
 			gc.GarbageCollect(state, opts.Gc.Args.Targets, state.ExpandLabels(state.Config.Gc.Keep), state.Config.Gc.Keep, state.Config.Gc.KeepLabel,
 				opts.Gc.Conservative, opts.Gc.TargetsOnly, opts.Gc.SrcsOnly, opts.Gc.NoPrompt, opts.Gc.DryRun, opts.Gc.Git)
@@ -760,14 +784,16 @@ var buildFunctions = map[string]func() int{
 		return 0
 	},
 	"export": func() int {
-		success, state := runBuild(opts.Export.Args.Targets, false, false, false)
+		success, state := runBuild(opts.Export.Args.Targets, buildOpts{ParseMetadata: true})
+
 		if success {
-			export.ToDir(state, opts.Export.Output, opts.Export.NoTrim, state.ExpandOriginalLabels())
+			export.Repo(state, opts.Export.Output, opts.Export.NoTrim, state.ExpandOriginalLabels())
 		}
+
 		return toExitCode(success, state)
 	},
 	"export.outputs": func() int {
-		success, state := runBuild(opts.Export.Outputs.Args.Targets, true, false, true)
+		success, state := runBuild(opts.Export.Outputs.Args.Targets, buildOpts{Build: true, IsQuery: true})
 		if success {
 			export.Outputs(state, opts.Export.Output, state.ExpandOriginalLabels())
 		}
@@ -788,6 +814,11 @@ var buildFunctions = map[string]func() int{
 		labels := plz.ReadStdinLabels(opts.Query.ReverseDeps.Args.Targets)
 		return runQuery(true, append(labels, core.WholeGraph...), func(state *core.BuildState) {
 			query.ReverseDeps(state, state.ExpandLabels(labels), opts.Query.ReverseDeps.Level, opts.Query.ReverseDeps.Hidden)
+		})
+	},
+	"query.runtimedeps": func() int {
+		return runQuery(true, opts.Query.RuntimeDeps.Args.Targets, func(state *core.BuildState) {
+			query.RuntimeDeps(os.Stdout, state, state.ExpandOriginalLabels())
 		})
 	},
 	"query.somepath": func() int {
@@ -819,6 +850,22 @@ var buildFunctions = map[string]func() int{
 		return runQuery(true, opts.Query.Output.Args.Targets, func(state *core.BuildState) {
 			query.TargetOutputs(state.Graph, state.ExpandOriginalLabels(), opts.Query.Output.JSON)
 		})
+	},
+	"query.metadata": func() int {
+		if success, state := runBuild(opts.Query.Metadata.Args.Targets, buildOpts{ParseMetadata: true, IsQuery: true}); success {
+			m := opts.Query.Metadata
+			query.Metadata(state, state.ExpandOriginalLabels(), query.MetadataOpts{
+				TargetDetailsOpts: query.TargetDetailsOpts{
+					IncludeSources: m.Sources || m.All,
+					IncludeDeps:    m.Deps || m.All,
+					IncludeOutputs: m.Outputs || m.All,
+				},
+				IncludeAllStatements: m.AllStatements,
+				ShowHidden:           m.Hidden,
+			})
+			return 0
+		}
+		return 1
 	},
 	"query.completions": func() int {
 		// Somewhat fiddly because the inputs are not necessarily well-formed at this point.
@@ -950,14 +997,14 @@ var buildFunctions = map[string]func() int{
 			log.Fatalf("%s", err)
 		}
 		readConfig()
-		_, before := runBuild(core.WholeGraph, false, false, false)
+		_, before := runBuild(core.WholeGraph, buildOpts{})
 		// N.B. Ignore failure here; if we can't parse the graph before then it will suffice to
 		//      assume that anything we don't know about has changed.
 		if err := scm.Checkout(original); err != nil {
 			log.Fatalf("%s", err)
 		}
 		readConfig()
-		success, after := runBuild(core.WholeGraph, false, false, false)
+		success, after := runBuild(core.WholeGraph, buildOpts{})
 		if !success {
 			return 1
 		}
@@ -989,7 +1036,7 @@ var buildFunctions = map[string]func() int{
 	"watch": func() int {
 		targets, args := testTargets(opts.Watch.Args.Target, opts.Watch.Args.Args, false, "")
 		// Don't ask it to test now since we don't know if any of them are tests yet.
-		success, state := runBuild(targets, true, false, false)
+		success, state := runBuild(targets, buildOpts{Build: true})
 		state.NeedRun = opts.Watch.Run
 		watch.Watch(state, state.ExpandOriginalLabels(), args, opts.Watch.NoTest, runPlease)
 		return toExitCode(success, state)
@@ -1014,7 +1061,7 @@ var buildFunctions = map[string]func() int{
 			opts.Generate.Args.Targets = []core.BuildLabel{target}
 		}
 
-		if success, state := runBuild(opts.Generate.Args.Targets, true, false, true); success {
+		if success, state := runBuild(opts.Generate.Args.Targets, buildOpts{Build: true, IsQuery: true}); success {
 			if opts.Generate.Gitignore != "" {
 				err := generate.UpdateGitignore(state.Graph, state.ExpandOriginalLabels(), opts.Generate.Gitignore)
 				if err != nil {
@@ -1056,7 +1103,7 @@ func runTool(_tool tool.Tool) int {
 	// We skip loading the repo config in init for `plz tool` to allow this command to work outside of a repo root. If
 	// the tool looks like a build label, we need to set the repo root now.
 	config = mustReadConfigAndSetRoot(false)
-	if success, state := runBuild(label, true, false, false); success {
+	if success, state := runBuild(label, buildOpts{Build: true}); success {
 		annotatedOutputLabels := core.AnnotateLabels(label)
 		run.Run(state, annotatedOutputLabels[0], opts.Tool.Args.Args.AsStrings(), false, false, false, "", "")
 	}
@@ -1088,7 +1135,7 @@ func runQuery(needFullParse bool, labels []core.BuildLabel, onSuccess func(state
 	if len(labels) == 0 {
 		labels = core.WholeGraph
 	}
-	if success, state := runBuild(labels, false, false, true); success {
+	if success, state := runBuild(labels, buildOpts{IsQuery: true}); success {
 		onSuccess(state)
 		return 0
 	}
@@ -1100,7 +1147,7 @@ func doTest(targets []core.BuildLabel, args []string, surefireDir cli.Filepath, 
 	fs.RemoveAll(string(resultsFile))
 	os.MkdirAll(string(surefireDir), core.DirPermissions)
 	opts.Test.StateArgs = args
-	success, state := runBuild(targets, true, true, false)
+	success, state := runBuild(targets, buildOpts{Build: true, Test: true})
 	test.CopySurefireXMLFilesToDir(state, string(surefireDir))
 	test.WriteResultsToFileOrDie(state.Graph, string(resultsFile), state.Config.Test.StoreTestOutputOnSuccess)
 	return success, state
@@ -1115,7 +1162,7 @@ func prettyOutput(interactiveOutput bool, plainOutput bool, verbosity cli.Verbos
 }
 
 // Please starts & runs the main build process through to its completion.
-func Please(targets []core.BuildLabel, config *core.Configuration, shouldBuild, shouldTest bool) (bool, *core.BuildState) {
+func Please(targets []core.BuildLabel, config *core.Configuration, buildOpts buildOpts) (bool, *core.BuildState) {
 	if opts.BuildFlags.NumThreads > 0 {
 		config.Please.NumThreads = opts.BuildFlags.NumThreads
 		config.Parse.NumThreads = opts.BuildFlags.NumThreads
@@ -1137,9 +1184,7 @@ func Please(targets []core.BuildLabel, config *core.Configuration, shouldBuild, 
 	}
 	state.TestSequentially = opts.Test.Sequentially || opts.Cover.Sequentially // Similarly here.
 	state.TestArgs = opts.Test.StateArgs
-	state.NeedCoverage = opts.Cover.active
-	state.NeedBuild = shouldBuild
-	state.NeedTests = shouldTest
+	state.NeedCoverage = opts.Cover.active || config.Build.Config == "cover"
 	state.NeedRun = !opts.Run.Args.Target.IsEmpty() || len(opts.Run.Parallel.PositionalArgs.Targets) > 0 || len(opts.Run.Sequential.PositionalArgs.Targets) > 0 || !opts.Exec.Args.Target.IsEmpty() || len(opts.Exec.Sequential.Args.Targets) > 0 || len(opts.Exec.Parallel.Args.Targets) > 0 || opts.Tool.Args.Tool != "" || debug
 	state.NeedHashesOnly = len(opts.Hash.Args.Targets) > 0
 	state.PrepareOnly = opts.Build.Shell != "" || opts.Test.Shell != "" || opts.Cover.Shell != ""
@@ -1153,6 +1198,9 @@ func Please(targets []core.BuildLabel, config *core.Configuration, shouldBuild, 
 	state.ShowAllOutput = opts.OutputFlags.ShowAllOutput
 	state.ParsePackageOnly = opts.ParsePackageOnly
 	state.EnableBreakpoints = opts.BehaviorFlags.Debug
+	state.NeedBuild = buildOpts.Build
+	state.NeedTests = buildOpts.Test
+	state.ParseMetadata = buildOpts.ParseMetadata
 	state.NeedDebugDeps = debug
 
 	// What outputs get downloaded in remote execution.
@@ -1204,15 +1252,17 @@ func runPlease(state *core.BuildState, targets []core.BuildLabel) {
 	pretty := prettyOutput(opts.OutputFlags.InteractiveOutput, opts.OutputFlags.PlainOutput || opts.BehaviorFlags.Debug, opts.OutputFlags.Verbosity) && state.NeedBuild && !streamTests
 	state.Cache = cache.NewCache(state)
 
-	// Run the display
-	state.Results() // important this is called now, don't ask...
+	// Run the display & build simultaneously
+	results := state.Results()
+	var progress plz.Progress
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		output.MonitorState(state, !pretty, detailedTests, streamTests, shell, shellRun, string(opts.OutputFlags.TraceFile))
-		wg.Done()
-	}()
-	plz.Run(targets, opts.BuildFlags.PreTargets, state, config, state.TargetArch)
+	wg.Go(func() {
+		output.MonitorState(state, &progress, results, !pretty, detailedTests, streamTests, shell, shellRun, string(opts.OutputFlags.TraceFile))
+	})
+	if err := plz.Run(targets, opts.BuildFlags.PreTargets, state, &progress, state.TargetArch); err != nil {
+		// Failures to build are logged through the central error reporting mechanism and will be printed by MonitorState above.
+		log.Debug("Build error: %s", err)
+	}
 	wg.Wait()
 }
 
@@ -1305,10 +1355,19 @@ func readConfig() *core.Configuration {
 	return cfg
 }
 
+// buildOpts specifies parameter for the core.runBuild method.
+type buildOpts struct {
+	Build   bool
+	Test    bool
+	IsQuery bool
+	// ParseMetadata is true if we want to store BUILD file metadata during parsing.
+	ParseMetadata bool
+}
+
 // Runs the actual build
 // Which phases get run are controlled by shouldBuild and shouldTest.
-func runBuild(targets []core.BuildLabel, shouldBuild, shouldTest, isQuery bool) (bool, *core.BuildState) {
-	if !isQuery {
+func runBuild(targets []core.BuildLabel, buildOpts buildOpts) (bool, *core.BuildState) {
+	if !buildOpts.IsQuery {
 		opts.BuildFlags.Exclude = append(opts.BuildFlags.Exclude, "manual", "manual:"+core.OsArch)
 	}
 	if stat, _ := os.Stdin.Stat(); (stat.Mode()&os.ModeCharDevice) == 0 && !plz.ReadingStdin(targets) {
@@ -1320,7 +1379,7 @@ func runBuild(targets []core.BuildLabel, shouldBuild, shouldTest, isQuery bool) 
 	if len(targets) == 0 {
 		targets = core.InitialPackage()
 	}
-	return Please(targets, config, shouldBuild, shouldTest)
+	return Please(targets, config, buildOpts)
 }
 
 var originalWorkingDirectory string
@@ -1362,6 +1421,12 @@ func mustReadConfigAndSetRoot(forceUpdate bool) *core.Configuration {
 			opts.OutputFlags.LogFile = cli.Filepath(filepath.Join(core.RepoRoot, string(opts.OutputFlags.LogFile)))
 		}
 		cli.InitFileLogging(string(opts.OutputFlags.LogFile), opts.OutputFlags.LogFileLevel, opts.OutputFlags.LogAppend)
+	}
+	if opts.OutputFlags.AuditLogDir != "" {
+		if !filepath.IsAbs(opts.OutputFlags.AuditLogDir) {
+			opts.OutputFlags.AuditLogDir = filepath.Join(core.RepoRoot, opts.OutputFlags.AuditLogDir)
+		}
+		audit.InitAuditLogging(opts.OutputFlags.AuditLogDir)
 	}
 	if opts.BehaviorFlags.NoHashVerification {
 		log.Warning("You've disabled hash verification; this is intended to help temporarily while modifying build targets. You shouldn't use this regularly.")
@@ -1412,7 +1477,7 @@ func getCompletions(qry string) (*query.CompletionPackages, []string) {
 
 	if completions.PackageToParse != "" || completions.IsRoot {
 		labelsToParse := []core.BuildLabel{{PackageName: completions.PackageToParse, Name: "all"}}
-		if success, state := Please(labelsToParse, config, false, false); success {
+		if success, state := Please(labelsToParse, config, buildOpts{}); success {
 			return completions, query.Completions(state.Graph, completions, binary, isTest, completions.Hidden)
 		}
 	}
@@ -1573,6 +1638,7 @@ func execute(command string) int {
 		}
 		defer f.Close()
 		defer pprof.WriteHeapProfile(f)
+		defer runtime.GC()
 	}
 	if opts.MutexProfile != "" {
 		runtime.SetMutexProfileFraction(1)
@@ -1591,6 +1657,8 @@ func execute(command string) int {
 			runtime.StopTrace()
 		}()
 	}
+
+	defer audit.Shutdown()
 
 	log.Debugf("plz %v", command)
 	commandInvocationCount.WithLabelValues(command, metrics.CILabel).Inc()

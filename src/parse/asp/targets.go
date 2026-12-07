@@ -1,6 +1,7 @@
 package asp
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,6 +31,9 @@ const (
 	outsBuildRuleArgIdx
 	depsBuildRuleArgIdx
 	exportedDepsBuildRuleArgIdx
+	runtimeDepsBuildRuleArgIdx
+	runtimeDepsFromSrcsBuildRuleArgIdx
+	runtimeDepsFromDepsBuildRuleArgIdx
 	secretsBuildRuleArgIdx
 	toolsBuildRuleArgIdx
 	testToolsBuildRuleArgIdx
@@ -72,6 +76,8 @@ const (
 	fileContentArgIdx
 	subrepoArgIdx
 	noTestCoverageArgIdx
+	srcListFilesIdx
+	testCmdArgsPlaceholderBuildRuleArgIdx
 )
 
 // createTarget creates a new build target as part of build_rule().
@@ -112,6 +118,7 @@ func createTarget(s *scope, args []pyObject) *core.BuildTarget {
 	target.IsTextFile = args[cmdBuildRuleArgIdx] == textFileCommand
 	target.Local = isTruthy(localBuildRuleArgIdx)
 	target.ExitOnError = isTruthy(exitOnErrorArgIdx)
+	target.SrcListFiles = isTruthy(srcListFilesIdx)
 	for _, o := range asStringList(s, args[outDirsBuildRuleArgIdx], "output_dirs") {
 		target.AddOutputDirectory(o)
 	}
@@ -139,6 +146,11 @@ func createTarget(s *scope, args []pyObject) *core.BuildTarget {
 	if target.IsRemoteFile {
 		target.AddLabel("remote")
 	}
+	// filegroups don't really produce any outputs of their own - they're just the filegroup's own sources.
+	// The run-time dependencies of a filegroup's sources should therefore be treated as the filegroup's own
+	// run-time dependencies.
+	target.RuntimeDependenciesFromSources = target.IsFilegroup || isTruthy(runtimeDepsFromSrcsBuildRuleArgIdx)
+	target.RuntimeDependenciesFromDependencies = isTruthy(runtimeDepsFromDepsBuildRuleArgIdx)
 	target.Command, target.Commands = decodeCommands(s, args[cmdBuildRuleArgIdx])
 	if test {
 		target.Test = new(core.TestFields)
@@ -167,6 +179,9 @@ func createTarget(s *scope, args []pyObject) *core.BuildTarget {
 		target.Test.Sandbox = isTruthy(testSandboxBuildRuleArgIdx)
 		target.Test.NoOutput = isTruthy(noTestOutputBuildRuleArgIdx)
 		target.Test.NoCoverage = target.Test.NoOutput || isTruthy(noTestCoverageArgIdx)
+		if argsPlaceholder := args[testCmdArgsPlaceholderBuildRuleArgIdx]; argsPlaceholder != nil && argsPlaceholder != None {
+			target.Test.ArgsPlaceholder = string(argsPlaceholder.(pyString))
+		}
 	}
 
 	if err := validateSandbox(s.state, target); err != nil {
@@ -268,9 +283,10 @@ func populateTarget(s *scope, t *core.BuildTarget, args []pyObject) {
 	addMaybeNamedOutput(s, "outs", args[outsBuildRuleArgIdx], t.AddOutput, t.AddNamedOutput, t, false)
 	addMaybeNamedOutput(s, "optional_outs", args[optionalOutsBuildRuleArgIdx], t.AddOptionalOutput, nil, t, true)
 	t.HintDependencies(depLen(args[depsBuildRuleArgIdx]) + depLen(args[exportedDepsBuildRuleArgIdx]) + depLen(args[internalDepsBuildRuleArgIdx]))
-	addDependencies(s, "deps", args[depsBuildRuleArgIdx], t, false, false)
-	addDependencies(s, "exported_deps", args[exportedDepsBuildRuleArgIdx], t, true, false)
-	addDependencies(s, "internal_deps", args[internalDepsBuildRuleArgIdx], t, false, true)
+	addDependencies(s, "deps", args[depsBuildRuleArgIdx], t, false, false, false)
+	addDependencies(s, "exported_deps", args[exportedDepsBuildRuleArgIdx], t, true, false, false)
+	addDependencies(s, "internal_deps", args[internalDepsBuildRuleArgIdx], t, false, true, false)
+	addDependencies(s, "runtime_deps", args[runtimeDepsBuildRuleArgIdx], t, false, false, true)
 	addStrings(s, "labels", args[labelsBuildRuleArgIdx], t.AddLabel)
 	addStrings(s, "hashes", args[hashesBuildRuleArgIdx], t.AddHash)
 	addStrings(s, "licences", args[licencesBuildRuleArgIdx], t.AddLicence)
@@ -289,10 +305,10 @@ func populateTarget(s *scope, t *core.BuildTarget, args []pyObject) {
 	addMaybeNamedSecret(s, "secrets", args[secretsBuildRuleArgIdx], t.AddSecret, t.AddNamedSecret, t, true)
 	addProvides(s, "provides", args[providesBuildRuleArgIdx], t)
 	if f := callbackFunction(s, "pre_build", args[preBuildBuildRuleArgIdx], 1, "argument"); f != nil {
-		t.PreBuildFunction = &preBuildFunction{f: f, s: s}
+		t.PreBuildFunction = &preBuildFunction{f: f, config: s.config}
 	}
 	if f := callbackFunction(s, "post_build", args[postBuildBuildRuleArgIdx], 2, "arguments"); f != nil {
-		t.PostBuildFunction = &postBuildFunction{f: f, s: s}
+		t.PostBuildFunction = &postBuildFunction{f: f, config: s.config}
 	}
 
 	if t.IsTest() {
@@ -330,6 +346,10 @@ func addEntryPoints(s *scope, arg pyObject, target *core.BuildTarget) {
 func addEnv(s *scope, arg pyObject, target *core.BuildTarget) {
 	envPy, ok := asDict(arg)
 	s.Assert(ok, "env must be a dict")
+
+	if len(envPy) == 0 {
+		return
+	}
 
 	env := make(map[string]string, len(envPy))
 	for name, val := range envPy {
@@ -470,13 +490,13 @@ func addMaybeNamedSecret(s *scope, name string, obj pyObject, anon func(string),
 }
 
 // addDependencies adds dependencies to a target, which may or may not be exported.
-func addDependencies(s *scope, name string, obj pyObject, target *core.BuildTarget, exported, internal bool) {
+func addDependencies(s *scope, name string, obj pyObject, target *core.BuildTarget, exported, internal, runtime bool) {
 	addStrings(s, name, obj, func(str string) {
 		if s.state.Config.Bazel.Compatibility && !core.LooksLikeABuildLabel(str) && !strings.HasPrefix(str, "@") {
 			// *sigh*... Bazel seems to allow an implicit : on the start of dependencies
 			str = ":" + str
 		}
-		target.AddMaybeExportedDependency(assertNotPseudoLabel(s, s.parseLabelInPackage(str, s.pkg)), exported, false, internal)
+		target.AddMaybeExportedDependency(assertNotPseudoLabel(s, s.parseLabelInPackage(str, s.pkg)), exported, false, internal, runtime)
 	})
 }
 
@@ -603,14 +623,16 @@ func callbackFunction(s *scope, name string, obj pyObject, requiredArguments int
 
 // A preBuildFunction implements the core.PreBuildFunction interface
 type preBuildFunction struct {
-	f *pyFunc
-	s *scope
+	f      *pyFunc
+	config *pyConfig
 }
 
 func (f *preBuildFunction) Call(target *core.BuildTarget) error {
-	s := f.f.scope.NewPackagedScope(f.f.scope.state.Graph.PackageOrDie(target.Label), f.f.scope.mode, 1)
-	s.config = f.s.config
-	s.Set("CONFIG", f.s.config)
+	// Callbacks run during the build, long after the parse that defined them; there is no parse in
+	// flight to inherit a context from.
+	s := f.f.scope.NewPackagedScope(context.Background(), f.f.scope.state.Graph.PackageOrDie(target.Label), 1)
+	s.config = f.config
+	s.Set("CONFIG", f.config)
 	s.Callback = true
 	s.Set(f.f.args[0], pyString(target.Label.Name))
 	_, err := s.interpreter.interpretStatements(s, f.f.code)
@@ -623,14 +645,16 @@ func (f *preBuildFunction) String() string {
 
 // A postBuildFunction implements the core.PostBuildFunction interface
 type postBuildFunction struct {
-	f *pyFunc
-	s *scope
+	f      *pyFunc
+	config *pyConfig
 }
 
 func (f *postBuildFunction) Call(target *core.BuildTarget, output string) error {
-	s := f.f.scope.NewPackagedScope(f.f.scope.state.Graph.PackageOrDie(target.Label), f.f.scope.mode, 2)
-	s.config = f.s.config
-	s.Set("CONFIG", f.s.config)
+	// Callbacks run during the build, long after the parse that defined them; there is no parse in
+	// flight to inherit a context from.
+	s := f.f.scope.NewPackagedScope(context.Background(), f.f.scope.state.Graph.PackageOrDie(target.Label), 2)
+	s.config = f.config
+	s.Set("CONFIG", f.config)
 	s.Callback = true
 	s.Set(f.f.args[0], pyString(target.Label.Name))
 	s.Set(f.f.args[1], fromStringList(strings.Split(strings.TrimSpace(output), "\n")))

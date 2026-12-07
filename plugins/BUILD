@@ -1,23 +1,23 @@
 plugin_repo(
     name = "go",
     plugin = "go-rules",
-    revision = "v1.21.5",
+    revision = "v1.31.1",
 )
 
 plugin_repo(
     name = "cc",
     plugin = "cc-rules",
-    revision = "v0.3.2",
+    revision = "v0.7.3",
 )
 
 plugin_repo(
     name = "shell",
     plugin = "shell-rules",
-    revision = "v0.1.1",
+    revision = "v0.2.1",
 )
 
 plugin_repo(
     name = "python",
     plugin = "python-rules",
-    revision = "v1.7.4",
+    revision = "v2.0.2",
 )

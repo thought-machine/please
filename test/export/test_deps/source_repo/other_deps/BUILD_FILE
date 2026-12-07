@@ -1,0 +1,13 @@
+genrule(
+    name = "other_target",
+    outs = ["other.txt"],
+    cmd = "echo 'other' > $OUT",
+    visibility = ["PUBLIC"],
+)
+
+genrule(
+    name = "unused",
+    outs = ["unused.out"],
+    cmd = "echo 'unused' > $OUT",
+    visibility = ["PUBLIC"],
+)

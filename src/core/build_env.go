@@ -22,6 +22,7 @@ type BuildEnv map[string]string
 // on any specific target etc.
 func GeneralBuildEnvironment(state *BuildState) BuildEnv {
 	env := BuildEnv{
+		"PLZ_ENV": "1",
 		// Need this for certain tools, for example sass
 		"LANG": state.Config.Build.Lang,
 		// Need to know these for certain rules.
@@ -72,12 +73,11 @@ func TargetEnvironment(state *BuildState, target *BuildTarget) BuildEnv {
 func BuildEnvironment(state *BuildState, target *BuildTarget, tmpDir string) BuildEnv {
 	env := TargetEnvironment(state, target)
 	sources := target.AllSourcePaths(state.Graph)
-	outEnv := target.GetTmpOutputAll(target.Outputs())
+	outEnv := target.GetTmpOutputAll(target.Outputs(state.Graph))
 	abs := filepath.IsAbs(tmpDir)
 
 	env["TMP_DIR"] = tmpDir
 	env["TMPDIR"] = tmpDir
-	env["SRCS"] = strings.Join(sources, " ")
 	env["OUTS"] = strings.Join(outEnv, " ")
 	env["HOME"] = tmpDir
 	// Set a consistent hash seed for Python. Important for build determinism.
@@ -87,16 +87,21 @@ func BuildEnvironment(state *BuildState, target *BuildTarget, tmpDir string) Bui
 	if len(outEnv) == 1 {
 		env["OUT"] = resolveOut(outEnv[0], tmpDir, target.Sandbox)
 	}
-	// The SRC variable is only available on rules that have a single source file.
-	if len(sources) == 1 {
-		env["SRC"] = sources[0]
+
+	if !target.SrcListFiles {
+		env["SRCS"] = strings.Join(sources, " ")
+		// The SRC variable is only available on rules that have a single source file.
+		if len(sources) == 1 {
+			env["SRC"] = sources[0]
+		}
+		// Named source groups if the target declared any.
+		for name, srcs := range target.NamedSources {
+			paths := target.SourcePaths(state.Graph, srcs)
+			// TODO(macripps): Quote these to prevent spaces from breaking everything (consider joining with NUL or sth?)
+			env["SRCS_"+strings.ToUpper(name)] = strings.Join(paths, " ")
+		}
 	}
-	// Named source groups if the target declared any.
-	for name, srcs := range target.NamedSources {
-		paths := target.SourcePaths(state.Graph, srcs)
-		// TODO(macripps): Quote these to prevent spaces from breaking everything (consider joining with NUL or sth?)
-		env["SRCS_"+strings.ToUpper(name)] = strings.Join(paths, " ")
-	}
+
 	// Named output groups similarly.
 	for name, outs := range target.DeclaredNamedOutputs() {
 		outs = target.GetTmpOutputAll(outs)
@@ -169,8 +174,8 @@ func TestEnvironment(state *BuildState, target *BuildTarget, testDir string, run
 		env["COVERAGE"] = "true"
 		env["COVERAGE_FILE"] = filepath.Join(testDir, CoverageFile)
 	}
-	if len(target.Outputs()) > 0 {
-		env["TEST"] = resolveOut(target.Outputs()[0], testDir, target.Test.Sandbox)
+	if outputs := target.Outputs(state.Graph); len(outputs) > 0 {
+		env["TEST"] = resolveOut(outputs[0], testDir, target.Test.Sandbox)
 	}
 	// Bit of a hack for gcov which needs access to its .gcno files.
 	if target.HasLabel("cc") {
@@ -192,7 +197,7 @@ func TestEnvironment(state *BuildState, target *BuildTarget, testDir string, run
 func RunEnvironment(state *BuildState, target *BuildTarget, inTmpDir bool) BuildEnv {
 	env := RuntimeEnvironment(state, target, true, inTmpDir)
 
-	outEnv := target.Outputs()
+	outEnv := target.Outputs(state.Graph)
 	env["OUTS"] = strings.Join(outEnv, " ")
 	// The OUT variable is only available on rules that have a single output.
 	if len(outEnv) == 1 {
@@ -212,7 +217,7 @@ func ExecEnvironment(state *BuildState, target *BuildTarget, execDir string) Bui
 	// of input and output in the terminal where the program is run.
 	env["TERM"] = os.Getenv("TERM")
 
-	outEnv := target.Outputs()
+	outEnv := target.Outputs(state.Graph)
 	// OUTS/OUT environment variables being always set is for backwards-compatibility.
 	// Ideally, if the target is a test these variables shouldn't be set.
 	env["OUTS"] = strings.Join(outEnv, " ")
@@ -344,7 +349,7 @@ func toolPath(state *BuildState, tool BuildInput, abs bool) string {
 		if o, ok := tool.(AnnotatedOutputLabel); ok {
 			entryPoint = o.Annotation
 		}
-		path := state.Graph.TargetOrDie(label).toolPath(abs, entryPoint)
+		path := state.Graph.TargetOrDie(label).toolPath(state.Graph, abs, entryPoint)
 		if !strings.Contains(path, "/") {
 			path = "./" + path
 		}

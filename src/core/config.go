@@ -4,6 +4,9 @@ package core
 
 import (
 	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding"
 	"fmt"
 	"io"
 	iofs "io/fs"
@@ -49,7 +52,7 @@ const ArchConfigFileName string = ".plzconfig_" + OsArch
 const LocalConfigFileName string = ".plzconfig.local"
 
 // MachineConfigFileName is the file name for the machine-level config - can use this to override
-// things for a particular machine (eg. build machine with different caching behaviour).
+// things for a particular machine (e.g. build machine with different caching behaviour).
 const MachineConfigFileName = "/etc/please/plzconfig"
 
 // UserConfigFileName is the file name for user-specific config (for all their repos).
@@ -122,7 +125,7 @@ func checkPluginVersionRequirements(config *Configuration) {
 
 // ReadDefaultConfigFiles reads all the config files from the default locations and
 // merges them into a config object.
-// The repo root must have already have been set before calling this.
+// The repo root must have already been set before calling this.
 func ReadDefaultConfigFiles(fs iofs.FS, profiles []ConfigProfile) (*Configuration, error) {
 	s := make([]string, len(profiles))
 	for i, p := range profiles {
@@ -227,7 +230,7 @@ func ReadConfigFiles(fs iofs.FS, filenames []string, profiles []string) (*Config
 	setDefault(&config.Build.HashCheckers, "sha1", "sha256", "blake3")
 	setDefault(&config.Build.PassUnsafeEnv)
 	setDefault(&config.Build.PassEnv)
-	setDefault(&config.Cover.FileExtension, ".go", ".py", ".java", ".tsx", ".ts", ".js", ".cc", ".h", ".c")
+	setDefault(&config.Cover.FileExtension, ".go", ".py", ".java", ".tsx", ".ts", ".js", ".cc", ".h", ".c", ".rs")
 	setDefault(&config.Cover.ExcludeExtension, ".pb.go", "_pb2.py", ".spec.tsx", ".spec.ts", ".spec.js", ".pb.cc", ".pb.h", "_test.py", "_test.go", "_pb.go", "_bindata.go", "_test_main.cc")
 	setDefault(&config.Proto.Language, "cc", "py", "java", "go", "js")
 	setDefault(&config.Parse.BuildDefsDir, "build_defs")
@@ -398,8 +401,8 @@ func DefaultConfiguration() *Configuration {
 	if dir, err := os.UserCacheDir(); err == nil {
 		config.Cache.Dir = filepath.Join(dir, "please")
 	}
-	config.Cache.DirCacheHighWaterMark = 10 * cli.GiByte
-	config.Cache.DirCacheLowWaterMark = 8 * cli.GiByte
+	config.Cache.DirCacheHighWaterMark = cli.Percentage(10)
+	config.Cache.DirCacheMaxAge = cli.Duration(7 * 24 * time.Hour)
 	config.Cache.DirClean = true
 	config.Cache.Workers = runtime.NumCPU() + 2 // Mirrors the number of workers in please.go.
 	config.Test.Timeout = cli.Duration(10 * time.Minute)
@@ -407,6 +410,7 @@ func DefaultConfiguration() *Configuration {
 	config.Display.MaxWorkers = 40
 	config.Display.ColourScheme = "dark"
 	config.Remote.NumExecutors = 20 // kind of arbitrary
+	config.Remote.CASConnections = 4
 	config.Remote.Secure = true
 	config.Remote.VerifyOutputs = true
 	config.Remote.UploadDirs = true
@@ -499,7 +503,7 @@ type Configuration struct {
 		PreloadSubincludes []BuildLabel `help:"Subinclude targets to preload by the parser before loading any BUILD files.\nSubincludes can be slow so it's recommended to use PreloadBuildDefs where possible." example:"///pleasings//python:requirements"`
 		BuildDefsDir       []string     `help:"Directory to look in when prompted for help topics that aren't known internally." example:"build_defs"`
 		NumThreads         int          `help:"Number of parallel parse operations to run.\nIs overridden by the --num_threads command line flag." example:"6"`
-		GitFunctions       bool         `help:"Activates built-in functions git_branch, git_commit, git_show and git_state. If disabled they will not be usable at parse time."`
+		GitFunctions       bool         `help:"Activates built-in functions git_branch, git_commit, git_show, git_state and git_tags. If disabled they will not be usable at parse time."`
 	} `help:"The [parse] section in the config contains settings specific to parsing files."`
 	Display struct {
 		UpdateTitle  bool   `help:"Updates the title bar of the shell window Please is running in as the build progresses. This isn't on by default because not everyone's shell is configured to reset it again after and we don't want to alter it forever."`
@@ -520,6 +524,7 @@ type Configuration struct {
 		PassEnv              []string     `help:"A list of environment variables to pass from the current environment to build rules. For example\n\nPassEnv = HTTP_PROXY\n\nwould copy your HTTP_PROXY environment variable to the build env for any rules."`
 		PassUnsafeEnv        []string     `help:"Similar to PassEnv, a list of environment variables to pass from the current environment to build rules. Unlike PassEnv, the environment variable values are not used when calculating build target hashes."`
 		HTTPProxy            cli.URL      `help:"A URL to use as a proxy server for downloads. Only applies to internal ones - e.g. self-updates or remote_file rules."`
+		AdditionalCACerts    []string     `help:"A list of paths to PEM-encoded CA certificates to trust in addition to the system trust store when making HTTPS connections, including to HTTPProxy. Only applies to internal downloads - e.g. self-updates or remote_file rules. Relative paths are resolved against the repo root."`
 		HashCheckers         []string     `help:"Set of hash algos supported by the 'hashes' argument on build rules. Defaults to: sha1,sha256,blake3." options:"sha1,sha256,blake3,xxhash,crc32,crc64"`
 		HashFunction         string       `help:"The hash function to use internally for build actions." options:"sha1,sha256,blake3,xxhash,crc32,crc64"`
 		ExitOnError          bool         `help:"True to have build actions automatically fail on error (essentially passing -e to the shell they run in)." var:"EXIT_ON_ERROR"`
@@ -532,23 +537,25 @@ type Configuration struct {
 	BuildConfig map[string]string `help:"A section of arbitrary key-value properties that are made available in the BUILD language. These are often useful for writing custom rules that need some configurable property.\n\n[buildconfig]\nandroid-tools-version = 23.0.2\n\nFor example, the above can be accessed as CONFIG.ANDROID_TOOLS_VERSION."`
 	BuildEnv    map[string]string `help:"A set of extra environment variables to define for build rules. For example:\n\n[buildenv]\nsecret-passphrase = 12345\n\nThis would become SECRET_PASSPHRASE for any rules. These can be useful for passing secrets into custom rules; any variables containing SECRET or PASSWORD won't be logged.\n\nIt's also useful if you'd like internal tools to honour some external variable."`
 	Cache       struct {
-		Workers                    int          `help:"Number of workers for uploading artifacts to remote caches, which is done asynchronously."`
-		Dir                        string       `help:"Sets the directory to use for the dir cache.\nThe default is 'please' under the user's cache dir (i.e. ~/.cache/please, ~/Library/Caches/please, etc), if set to the empty string the dir cache will be disabled." example:".plz-cache"`
-		DirCacheHighWaterMark      cli.ByteSize `help:"Starts cleaning the directory cache when it is over this number of bytes.\nCan also be given with human-readable suffixes like 10G, 200MB etc."`
-		DirCacheLowWaterMark       cli.ByteSize `help:"When cleaning the directory cache, it's reduced to at most this size."`
-		DirClean                   bool         `help:"Controls whether entries in the dir cache are cleaned or not. If disabled the cache will only grow."`
-		DirCompress                bool         `help:"Compresses stored artifacts in the dir cache. They are slower to store & retrieve but more compact."`
-		HTTPURL                    cli.URL      `help:"Base URL of the HTTP cache.\nNot set to anything by default which means the cache will be disabled."`
-		HTTPWriteable              bool         `help:"If True this plz instance will write content back to the HTTP cache.\nBy default it runs in read-only mode."`
-		HTTPTimeout                cli.Duration `help:"Timeout for operations contacting the HTTP cache, in seconds."`
-		HTTPConcurrentRequestLimit int          `help:"The maximum amount of concurrent requests that can be open. Default 20."`
-		HTTPRetry                  int          `help:"The maximum number of retries before a request will give up, if a request is retryable"`
-		StoreCommand               string       `help:"Use a custom command to store cache entries."`
-		RetrieveCommand            string       `help:"Use a custom command to retrieve cache entries."`
+		Workers                    int                      `help:"Number of workers for uploading artifacts to remote caches, which is done asynchronously."`
+		Dir                        string                   `help:"Sets the directory to use for the dir cache.\nThe default is 'please' under the user's cache dir (i.e. ~/.cache/please, ~/Library/Caches/please, etc), if set to the empty string the dir cache will be disabled." example:".plz-cache"`
+		DirCacheHighWaterMark      cli.ByteSizeOrPercentage `help:"Starts cleaning the directory cache when it is over this size.\nCan be given with human-readable suffixes like 10G, 200MB etc, or as a percentage of the size of the filesystem it's on, like 10%. Defaults to 10%.\nOnly files that aren't linked from elsewhere (e.g. into plz-out) count towards this, since removing them from the cache wouldn't free any space."`
+		DirCacheLowWaterMark       cli.ByteSize             `help:"When cleaning the directory cache, it's reduced to at most this size. Defaults to 80% of DirCacheHighWaterMark."`
+		DirCacheMaxAge             cli.Duration             `help:"Entries in the directory cache that haven't been used for longer than this are removed, regardless of its total size. Defaults to a week (168h)."`
+		DirCacheMinFreeSpace       cli.ByteSizeOrPercentage `help:"If free space on the filesystem holding the directory cache drops below this, entries are removed, least recently used first, until it's back above it. Can be given as a size or as a percentage of the size of the filesystem. Defaults to the larger of 5% and 5GB."`
+		DirClean                   bool                     `help:"Controls whether entries in the dir cache are cleaned or not. If disabled the cache will only grow."`
+		DirCompress                bool                     `help:"Compresses stored artifacts in the dir cache. They are slower to store & retrieve but more compact."`
+		HTTPURL                    cli.URL                  `help:"Base URL of the HTTP cache.\nNot set to anything by default which means the cache will be disabled."`
+		HTTPWriteable              bool                     `help:"If True this plz instance will write content back to the HTTP cache.\nBy default it runs in read-only mode."`
+		HTTPTimeout                cli.Duration             `help:"Timeout for operations contacting the HTTP cache, in seconds."`
+		HTTPConcurrentRequestLimit int                      `help:"The maximum amount of concurrent requests that can be open. Default 20."`
+		HTTPRetry                  int                      `help:"The maximum number of retries before a request will give up, if a request is retryable"`
+		StoreCommand               string                   `help:"Use a custom command to store cache entries."`
+		RetrieveCommand            string                   `help:"Use a custom command to retrieve cache entries."`
 	} `help:"Please has several built-in caches that can be configured in its config file.\n\nThe simplest one is the directory cache which by default is written into the .plz-cache directory. This allows for fast retrieval of code that has been built before (for example, when swapping Git branches).\n\nThere is also a remote RPC cache which allows using a centralised server to store artifacts. A typical pattern here is to have your CI system write artifacts into it and give developers read-only access so they can reuse its work.\n\nFinally there's a HTTP cache which is very similar, but a little obsolete now since the RPC cache outperforms it and has some extra features. Otherwise the two have similar semantics and share quite a bit of implementation.\n\nPlease has server implementations for both the RPC and HTTP caches."`
 	Test struct {
 		Timeout                  cli.Duration `help:"Default timeout applied to all tests. Can be overridden on a per-rule basis."`
-		DisableCoverage          []string     `help:"Disables coverage for tests that have any of these labels spcified."`
+		DisableCoverage          []string     `help:"Disables coverage for tests that have any of these labels specified."`
 		Upload                   cli.URL      `help:"URL to upload test results to (in XML format)"`
 		UploadGzipped            bool         `help:"True to upload the test results gzipped."`
 		StoreTestOutputOnSuccess bool         `help:"True to store stdout and stderr in the test results for successful tests."`
@@ -566,23 +573,27 @@ type Configuration struct {
 		CASURL                  string       `help:"URL for the CAS service, if it is different to the main one."`
 		AssetURL                string       `help:"URL for the remote asset server, if it is different to the main one."`
 		NumExecutors            int          `help:"Maximum number of remote executors to use simultaneously."`
+		CASConnections          int          `help:"Number of connections to open to the CAS server. More connections can improve throughput for large transfers, at the cost of more load on the server."`
 		Instance                string       `help:"Remote instance name to request; depending on the server this may be required."`
 		Name                    string       `help:"A name for this worker instance. This is attached to artifacts uploaded to remote storage." example:"agent-001"`
 		DisplayURL              string       `help:"A URL to browse the remote server with (e.g. using buildbarn-browser). Only used when printing hashes."`
-		TokenFile               string       `help:"A file containing a token that is attached to outgoing RPCs to authenticate them. This is somewhat bespoke; we are still investigating further options for authentication."`
+		TokenFile               string       `help:"A file containing a token that is attached to outgoing RPCs to authenticate them. Deprecated in favour of authcommand."`
+		AuthCommand             string       `help:"Shell command to run to generate an authentication token for the RPC calls (e.g. 'gcloud auth print-access-token'). If it is a JWT, it will automatically be renewed."`
 		Timeout                 cli.Duration `help:"Timeout for connections made to the remote server."`
 		Secure                  bool         `help:"Whether to use TLS for communication or not."`
 		VerifyOutputs           bool         `help:"Whether to verify all outputs are present after a cached remote execution action. Depending on your server implementation, you may require this to ensure files are really present."`
 		UploadDirs              bool         `help:"Uploads individual directory blobs after build actions. This might not be necessary with some servers, but if you aren't sure, you should leave it on."`
 		OptionalOutputsRequired bool         `help:"Requires that any optional outputs of build actions (optional test outputs, coverage when not opted out of) are produced. By default this is a non-fatal failure, but the actions may not cache remotely."`
+		SuppressVersionCheck    bool         `help:"Suppresses the error if the server reports a version outside what we support"`
 		Shell                   string       `help:"Path to the shell to use to execute actions in. Default is 'bash' which will be looked up by the server."`
 		Platform                []string     `help:"Platform properties to request from remote workers, in the format key=value."`
 		CacheDuration           cli.Duration `help:"Length of time before we re-check locally cached build actions. Default is unlimited."`
 		BuildID                 string       `help:"ID of the build action that's being run, to attach to remote requests. If not set then one is automatically generated."`
+		GRPCMetadata            []string     `help:"Custom gRPC metadata to attach to every remote execution RPC, in the format key=value. Can be repeated." example:"Mettle-Client-Type=please"`
 	} `help:"Settings related to remote execution & caching using the Google remote execution APIs. This section is still experimental and subject to change."`
 	Size  map[string]*Size `help:"Named sizes of targets; these are the definitions of what can be passed to the 'size' argument."`
 	Cover struct {
-		FileExtension    []string `help:"Extensions of files to consider for coverage.\nDefaults to .go, .py, .java, .tsx, .ts, .js, .cc, .h, and .c"`
+		FileExtension    []string `help:"Extensions of files to consider for coverage.\nDefaults to .go, .py, .java, .tsx, .ts, .js, .cc, .h, .c and .rs"`
 		ExcludeExtension []string `help:"Extensions of files to exclude from coverage.\nTypically this is for generated code; the default is to exclude protobuf extensions like .pb.go, _pb2.py, etc."`
 		ExcludeGlob      []string `help:"Exclude glob patterns from coverage.\nTypically this is for generated code and it is useful when there is no other discrimination possible."`
 	} `help:"Configuration relating to coverage reports."`
@@ -619,7 +630,7 @@ type Configuration struct {
 		WheelRepo           cli.URL  `help:"Defines a location for a remote repo that python_wheel rules will download from. See python_wheel for more information." var:"PYTHON_WHEEL_REPO"`
 		UsePyPI             bool     `help:"Whether or not to use PyPI for pip_library rules or not. Defaults to true, if you disable this you will presumably want to set DefaultPipRepo to use one of your own.\nIs overridden by the use_pypi argument to pip_library." var:"USE_PYPI"`
 		WheelNameScheme     []string `help:"Defines a custom templatized wheel naming scheme. Templatized variables should be surrounded in curly braces, and the available options are: url_base, package_name, version and initial (the first character of package_name). The default search pattern is '{url_base}/{package_name}-{version}-${{OS}}-${{ARCH}}.whl' along with a few common variants." var:"PYTHON_WHEEL_NAME_SCHEME"`
-		InterpreterOptions  string   `help:"Options to pass to the python interpeter, when writing shebangs for pex executables." var:"PYTHON_INTERPRETER_OPTIONS"`
+		InterpreterOptions  string   `help:"Options to pass to the python interpreter, when writing shebangs for pex executables." var:"PYTHON_INTERPRETER_OPTIONS"`
 		DisableVendorFlags  bool     `help:"Disables injection of vendor specific flags for pip while using pip_library. The option can be useful if you are using something like Pyenv, and the passing of additional flags or configuration that are vendor specific, e.g. --system, breaks your build." var:"DISABLE_VENDOR_FLAGS"`
 	} `help:"Please has built-in support for compiling Python.\nPlease's Python artifacts are pex files, which are essentially self-executable zip files containing all needed dependencies, bar the interpreter itself. This fits our aim of at least semi-static binaries for each language.\nSee https://github.com/pantsbuild/pex for more information.\nNote that due to differences between the environment inside a pex and outside some third-party code may not run unmodified (for example, it cannot simply open() files). It's possible to work around a lot of this, but if it all becomes too much it's possible to mark pexes as not zip-safe which typically resolves most of it at a modest speed penalty." exclude:"true"`
 	Java struct {
@@ -804,6 +815,32 @@ func (config *Configuration) EnsurePleaseLocation() {
 	}
 }
 
+// TLSConfig returns the TLS config to use for internal HTTPS downloads. It trusts the system cert
+// pool plus any certificates in Build.AdditionalCACerts, or is nil if there are none of the latter.
+func (config *Configuration) TLSConfig() (*tls.Config, error) {
+	if len(config.Build.AdditionalCACerts) == 0 {
+		return nil, nil
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("failed to load system cert pool: %w", err)
+	}
+	for _, path := range config.Build.AdditionalCACerts {
+		path = fs.ExpandHomePath(path)
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(RepoRoot, path)
+		}
+		pem, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read CA certificate: %w", err)
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("no valid PEM-encoded certificates found in %s", path)
+		}
+	}
+	return &tls.Config{RootCAs: pool}, nil
+}
+
 // Path returns the slice of strings corresponding to the PATH env var.
 func (config *Configuration) Path() []string {
 	config.GetBuildEnv() // ensure it is initialised
@@ -935,6 +972,9 @@ func applyOverrideOnSectionField(field reflect.Value, tag reflect.StructTag, val
 			field.Set(reflect.ValueOf(parts))
 		}
 	default:
+		if u, ok := field.Addr().Interface().(encoding.TextUnmarshaler); ok {
+			return u.UnmarshalText([]byte(value))
+		}
 		return fmt.Errorf("can't override config field of type %v", field.Kind())
 	}
 	return nil
@@ -1042,7 +1082,7 @@ func (config *Configuration) UpdateArgsWithAliases(args []string) []string {
 		for k, v := range config.Alias {
 			if arg == k {
 				aliasInvocationCount.WithLabelValues(k, metrics.CILabel).Inc()
-				// We could insert every token in v into os.Args at this point and then we could have
+				// We could insert every token in v into os.Args at this point, and then we could have
 				// aliases defined in terms of other aliases but that seems rather like overkill so just
 				// stick the replacement in wholesale instead.
 				// Do not ask about the inner append and the empty slice.

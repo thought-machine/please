@@ -68,7 +68,7 @@ func TestAdd(t *testing.T) {
 				Name:      "someTest",
 				Executions: []TestExecution{
 					{
-						Duration: &duration10,
+						Duration: duration10,
 					},
 				},
 			},
@@ -81,7 +81,7 @@ func TestAdd(t *testing.T) {
 				Name:      "someTest",
 				Executions: []TestExecution{
 					{
-						Duration: &duration20,
+						Duration: duration20,
 					},
 				},
 			},
@@ -90,7 +90,7 @@ func TestAdd(t *testing.T) {
 				Name:      "someTest2",
 				Executions: []TestExecution{
 					{
-						Duration: &duration20,
+						Duration: duration20,
 					},
 				},
 			},
@@ -111,7 +111,7 @@ func TestAdd(t *testing.T) {
 
 	success := testCase.Success()
 
-	assert.Equal(t, &duration10, success.Duration)
+	assert.Equal(t, duration10, success.Duration)
 
 	testCase = suite1.TestCases[1]
 
@@ -120,7 +120,7 @@ func TestAdd(t *testing.T) {
 
 	success = testCase.Success()
 
-	assert.Equal(t, &duration20, success.Duration)
+	assert.Equal(t, duration20, success.Duration)
 }
 
 func TestOrderedFiles(t *testing.T) {
@@ -135,4 +135,40 @@ func TestOrderedFiles(t *testing.T) {
 		"common/python/async_unblock.py",
 		"common/python/boto.py",
 	}, cov.OrderedFiles())
+}
+
+func TestDiscardSuccessOutput(t *testing.T) {
+	suite := TestSuite{
+		TestCases: TestCases{
+			{
+				Name: "flaky",
+				Executions: []TestExecution{
+					{Failure: &TestResultFailure{}, Stdout: "failure out", Stderr: "failure err"},
+					{Stdout: "success out", Stderr: "success err"},
+				},
+			},
+			{
+				Name: "errored",
+				Executions: []TestExecution{
+					{Error: &TestResultFailure{}, Stdout: "error out", Stderr: "error err"},
+				},
+			},
+			{
+				Name: "skipped",
+				Executions: []TestExecution{
+					{Skip: &TestResultSkip{Message: "skipped"}, Stdout: "skip out", Stderr: "skip err"},
+				},
+			},
+		},
+	}
+	suite.DiscardSuccessOutput()
+	assert.Equal(t, "failure out", suite.TestCases[0].Executions[0].Stdout)
+	assert.Equal(t, "failure err", suite.TestCases[0].Executions[0].Stderr)
+	assert.Equal(t, "", suite.TestCases[0].Executions[1].Stdout)
+	assert.Equal(t, "", suite.TestCases[0].Executions[1].Stderr)
+	assert.Equal(t, "error out", suite.TestCases[1].Executions[0].Stdout)
+	assert.Equal(t, "error err", suite.TestCases[1].Executions[0].Stderr)
+	assert.Equal(t, "", suite.TestCases[2].Executions[0].Stdout)
+	assert.Equal(t, "", suite.TestCases[2].Executions[0].Stderr)
+	assert.Equal(t, "skipped", suite.TestCases[2].Executions[0].Skip.Message)
 }

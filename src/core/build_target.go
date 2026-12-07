@@ -2,7 +2,9 @@ package core
 
 import (
 	"fmt"
+	"iter"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -10,8 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/errgroup"
 
 	"github.com/thought-machine/please/src/fs"
 )
@@ -85,6 +85,8 @@ type TestFields struct {
 	// Default is false, where tests are expected to, but we don't error if it's not there;
 	// this is mostly relevant for remote execution.
 	NoCoverage bool `name:"no_test_coverage"`
+	// The placeholder for test arguments. If not set, test args are appended to the command.
+	ArgsPlaceholder string `name:"test_cmd_args_placeholder"`
 }
 
 type DebugFields struct {
@@ -112,7 +114,9 @@ type BuildTarget struct {
 	// Dependencies of this target.
 	// Maps the original declaration to whatever dependencies actually got attached,
 	// which may be more than one in some cases. Also contains info about exporting etc.
-	dependencies []depInfo `name:"deps"`
+	dependencies []DeclaredDependency `name:"deps"`
+	// The run-time dependencies of this target.
+	runtimeDependencies []BuildLabel `name:"runtime_deps"`
 	// List of build target patterns that can use this build target.
 	Visibility []BuildLabel
 	// Source files of this rule. Can refer to build rules themselves.
@@ -142,10 +146,6 @@ type BuildTarget struct {
 	Test *TestFields `name:"test"`
 	// Debug related fields.
 	Debug *DebugFields
-	// If ShowProgress is true, this is used to store the current progress of the target.
-	Progress atomicFloat32 `print:"false"`
-	// For remote_files, this is the total size of the download (if known)
-	FileSize uint64 `print:"false"`
 	// Description displayed while the command is building.
 	// Default is just "Building" but it can be customised.
 	BuildingDescription string `name:"building_description"`
@@ -194,17 +194,19 @@ type BuildTarget struct {
 	EntryPoints map[string]string `name:"entry_points"`
 	// Used to arbitrate concurrent access to dependencies, and to the test results.
 	mutex sync.RWMutex `print:"false"`
-	// Used to notify once this target has built successfully.
-	finishedBuilding chan struct{} `print:"false"`
 	// Env are any custom environment variables to set for this build target
 	Env map[string]string `name:"env"`
 	// The content of text_file() rules
 	FileContent string `name:"content"`
+	// For remote_files, this is the total size of the download (if known)
+	FileSize uint64 `print:"false"`
 	// Represents the state of this build target (see below)
-	state int32 `print:"false"`
-	// If true, the target is needed for a subinclude and therefore we will have to make sure its
-	// outputs are available locally when built.
-	neededForSubinclude atomic.Bool `print:"false"`
+	state atomic.Int32 `print:"false"`
+	// If ShowProgress is true, this is used to store the current progress of the target.
+	Progress atomicFloat32 `print:"false"`
+	// If true, the interactive progress display will try to infer the target's progress
+	// via some heuristics on its output.
+	showProgress atomic.Bool `name:"progress"`
 	// The number of completed runs
 	completedRuns uint16 `print:"false"`
 	// True if this target is a binary (ie. runnable, will appear in plz-out/bin)
@@ -241,9 +243,24 @@ type BuildTarget struct {
 	IsTextFile bool `print:"false"`
 	// Marks that the target was added in a post-build function.
 	AddedPostBuild bool `print:"false"`
-	// If true, the interactive progress display will try to infer the target's progress
-	// via some heuristics on its output.
-	showProgress atomic.Bool `name:"progress"`
+	// Marks that this target was modified by a pre or post build function
+	ModifiedByCallback bool `print:"false"`
+	// If true, skips generating environment variables for sources; instead files will be generated in
+	// the build environment containing the lists of sources as follows:
+	//  - _plz/srcs (equivalent to $SRCS) always
+	//  - _plz/src (equivalent to $SRC) if the target has exactly one src
+	//  - _plz/named_srcs/foo (equivalent to $SRCS_FOO) if the target has a named src called foo
+	// Note that in contrast to the environment variables which are space separated, these files are
+	// newline separated. This can be used for targets which have too many sources to fit in an
+	// environment variable.
+	SrcListFiles bool `name:"src_list_files"`
+	// Whether to consider the run-time dependencies of this target's sources to be additional
+	// run-time dependencies of this target.
+	RuntimeDependenciesFromSources bool `name:"runtime_deps_from_srcs"`
+	// Whether to consider the run-time dependencies of this target's build-time dependencies
+	// (and exported dependencies of those targets) to be additional run-time dependencies of
+	// this target.
+	RuntimeDependenciesFromDependencies bool `name:"runtime_deps_from_deps"`
 }
 
 // ExpectedBuildMetadataVersionTag is the version tag that the current Please version expects. If this doesn't match
@@ -290,14 +307,14 @@ type PostBuildFunction interface {
 	Call(target *BuildTarget, output string) error
 }
 
-type depInfo struct {
-	declared *BuildLabel    // the originally declared dependency
-	deps     []*BuildTarget // list of actual deps
-	resolved bool           // has the graph resolved it
-	exported bool           // is it an exported dependency
-	internal bool           // is it an internal dependency (that is not picked up implicitly by transitive searches)
-	source   bool           // is it implicit because it's a source (not true if it's a dependency too)
-	data     bool           // is it a data item for a test
+// A DeclaredDependency represents a dependency declared by a target.
+type DeclaredDependency struct {
+	Label    BuildLabel // the originally declared dependency
+	Exported bool       // is it an exported dependency
+	Internal bool       // is it an internal dependency (that is not picked up implicitly by transitive searches)
+	Runtime  bool       // is it a run-time (and therefore implicitly transitive) dependency
+	Source   bool       // is it implicit because it's a source (not true if it's a dependency too)
+	Data     bool       // is it a data item for a test
 }
 
 // OutputDirectory is an output directory for the build rule. It may have a suffix of /** which means that we should
@@ -323,20 +340,16 @@ type BuildTargetState uint8
 
 // The available states for a target.
 const (
-	Inactive         BuildTargetState = iota // Target isn't used in current build
-	Semiactive                               // Target would be active if we needed a build
-	Active                                   // Target is going to be used in current build
-	Pending                                  // Target is ready to be built but not yet started.
-	Building                                 // Target is currently being built
-	Stopped                                  // We stopped building the target because we'd gone as far as needed.
-	Built                                    // Target has been successfully built
-	Cached                                   // Target has been retrieved from the cache
-	Unchanged                                // Target has been built but hasn't changed since last build
-	Reused                                   // Outputs of previous build have been reused.
-	BuiltRemotely                            // Target has been built but outputs are not necessarily local.
-	ReusedRemotely                           // Outputs of previous remote action have been reused.
-	DependencyFailed                         // At least one dependency of this target has failed.
-	Failed                                   // Target failed for some reason
+	Inactive       BuildTargetState = iota // Target isn't used in current build
+	Building                               // Target is currently being built
+	Stopped                                // We stopped building the target because we'd gone as far as needed.
+	Built                                  // Target has been successfully built
+	Cached                                 // Target has been retrieved from the cache
+	Unchanged                              // Target has been built but hasn't changed since last build
+	Reused                                 // Outputs of previous build have been reused.
+	BuiltRemotely                          // Target has been built but outputs are not necessarily local.
+	ReusedRemotely                         // Outputs of previous remote action have been reused.
+	Failed                                 // Target failed for some reason
 )
 
 // String implements the fmt.Stringer interface.
@@ -344,12 +357,6 @@ func (s BuildTargetState) String() string {
 	switch s {
 	case Inactive:
 		return "Inactive"
-	case Semiactive:
-		return "Semiactive"
-	case Active:
-		return "Active"
-	case Pending:
-		return "Pending"
 	case Building:
 		return "Building"
 	case Stopped:
@@ -362,8 +369,6 @@ func (s BuildTargetState) String() string {
 		return "Unchanged"
 	case Reused:
 		return "Reused"
-	case DependencyFailed:
-		return "Dependency Failed"
 	case Failed:
 		return "Failed"
 	case BuiltRemotely:
@@ -376,16 +381,14 @@ func (s BuildTargetState) String() string {
 }
 
 func (s BuildTargetState) IsBuilt() bool {
-	return Built <= s && s < DependencyFailed
+	return Built <= s && s < Failed
 }
 
 // NewBuildTarget constructs & returns a new BuildTarget.
 func NewBuildTarget(label BuildLabel) *BuildTarget {
 	return &BuildTarget{
 		Label:               label,
-		state:               int32(Inactive),
 		BuildingDescription: DefaultBuildingDescription,
-		finishedBuilding:    make(chan struct{}),
 	}
 }
 
@@ -513,6 +516,16 @@ func (target *BuildTarget) AllSourceLocalPaths(graph *BuildGraph) []string {
 	return target.allSourcePaths(graph, BuildInput.LocalPaths)
 }
 
+// SourceFullPaths is like AllSourceFullPaths but for a single source of this target.
+func (target *BuildTarget) SourceFullPaths(graph *BuildGraph, source BuildInput) []string {
+	return target.sourcePaths(graph, source, BuildInput.FullPaths)
+}
+
+// SourceLocalPaths is like AllSourceLocalPaths but for a single source of this target.
+func (target *BuildTarget) SourceLocalPaths(graph *BuildGraph, source BuildInput) []string {
+	return target.sourcePaths(graph, source, BuildInput.LocalPaths)
+}
+
 type buildPathsFunc func(BuildInput, *BuildGraph) []string
 
 func (target *BuildTarget) allSourcePaths(graph *BuildGraph, full buildPathsFunc) []string {
@@ -535,187 +548,267 @@ func (target *BuildTarget) AllURLs(state *BuildState) []string {
 	return ret
 }
 
-// resolveDependencies matches up all declared dependencies to the actual build targets.
-// TODO(peterebden,tatskaari): Work out if we really want to have this and how the suite of *Dependencies functions
-//
-//	below should behave (preferably nicely).
-func (target *BuildTarget) resolveDependencies(graph *BuildGraph, callback func(*BuildTarget) error) error {
-	var g errgroup.Group
-	target.mutex.RLock()
-	for i := range target.dependencies {
-		dep := &target.dependencies[i] // avoid using a loop variable here as it mutates each iteration
-		if len(dep.deps) > 0 {
-			continue // already done
-		}
-		g.Go(func() error {
-			if err := target.resolveOneDependency(graph, dep); err != nil {
-				return err
-			}
-			for _, d := range dep.deps {
-				if err := callback(d); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-	}
-	target.mutex.RUnlock()
-	return g.Wait()
-}
-
-func (target *BuildTarget) resolveOneDependency(graph *BuildGraph, dep *depInfo) error {
-	depTarget := graph.WaitForTarget(*dep.declared)
-	if depTarget == nil {
-		return fmt.Errorf("Couldn't find dependency %s", dep.declared)
-	}
-	dep.declared = &depTarget.Label // saves memory by not storing the label twice once resolved
-
-	providesLabels, ok := depTarget.provideFor(target)
-	if !ok {
-		target.mutex.Lock()
-		defer target.mutex.Unlock()
-
-		// Small optimisation to avoid re-looking-up the same target again.
-		dep.deps = []*BuildTarget{depTarget}
-		return nil
-	}
-
-	deps := make([]*BuildTarget, 0, len(providesLabels))
-	for _, l := range providesLabels {
-		providesTarget := graph.WaitForTarget(l)
-		if providesTarget == nil {
-			return fmt.Errorf("%s depends on %s (provided by %s), however that target doesn't exist", target, l, depTarget)
-		}
-		deps = append(deps, providesTarget)
-	}
-
-	target.mutex.Lock()
-	defer target.mutex.Unlock()
-
-	dep.deps = deps
-
-	return nil
-}
-
-// MustResolveDependencies is exposed only for testing purposes.
-// TODO(peterebden, tatskaari): See if we can get rid of this.
-func (target *BuildTarget) ResolveDependencies(graph *BuildGraph) error {
-	return target.resolveDependencies(graph, func(*BuildTarget) error { return nil })
-}
-
 // DeclaredDependencies returns all the targets this target declared any kind of dependency on (including sources and tools).
-func (target *BuildTarget) DeclaredDependencies() []BuildLabel {
-	target.mutex.RLock()
-	defer target.mutex.RUnlock()
-	ret := make(BuildLabels, len(target.dependencies))
-	for i, dep := range target.dependencies {
-		ret[i] = *dep.declared
+func (target *BuildTarget) DeclaredDependencies() iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		for _, dep := range target.dependencies {
+			if !yield(dep.Label) {
+				break
+			}
+		}
 	}
-	sort.Sort(ret)
-	return ret
 }
 
 // DeclaredDependenciesStrict returns the original declaration of this target's dependencies.
-func (target *BuildTarget) DeclaredDependenciesStrict() []BuildLabel {
-	target.mutex.RLock()
-	defer target.mutex.RUnlock()
-	ret := make(BuildLabels, 0, len(target.dependencies))
-	for _, dep := range target.dependencies {
-		if !dep.exported && !dep.source && !target.IsTool(*dep.declared) {
-			ret = append(ret, *dep.declared)
+func (target *BuildTarget) DeclaredDependenciesStrict() iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		for _, dep := range target.dependencies {
+			if !dep.Runtime && !dep.Exported && !dep.Source && !target.IsTool(dep.Label) {
+				if !yield(dep.Label) {
+					break
+				}
+			}
 		}
 	}
-	sort.Sort(ret)
-	return ret
 }
 
-// Dependencies returns the resolved dependencies of this target.
-func (target *BuildTarget) Dependencies() []*BuildTarget {
+// Dependencies returns the resolved dependencies of this target, applying any require/provide
+// relationships to map each declared dependency to the target(s) that actually satisfy it.
+//
+// The second return is the labels of any dependencies that aren't in the graph. For most callers
+// that indicates something has gone wrong and should be reported, but it's a legitimate state for
+// anything that runs while the graph is still being built up (e.g. the cycle detector).
+func (target *BuildTarget) Dependencies(graph *BuildGraph) ([]*BuildTarget, []BuildLabel) {
 	target.mutex.RLock()
-	defer target.mutex.RUnlock()
-	ret := make(BuildTargets, 0, len(target.dependencies))
-	for _, deps := range target.dependencies {
-		for _, dep := range deps.deps {
-			ret = append(ret, dep)
+	labels := make([]BuildLabel, len(target.dependencies))
+	for i, dep := range target.dependencies {
+		labels[i] = dep.Label
+	}
+	target.mutex.RUnlock()
+	ret := make([]*BuildTarget, 0, len(labels))
+	var unresolved []BuildLabel
+	for _, l := range labels {
+		depTarget := graph.Target(l)
+		if depTarget == nil {
+			unresolved = append(unresolved, l)
+			continue
+		}
+		for _, provided := range depTarget.ProvideFor(target) {
+			if t := graph.Target(provided); t != nil {
+				ret = append(ret, t)
+			} else {
+				unresolved = append(unresolved, provided)
+			}
 		}
 	}
-	sort.Sort(ret)
-	return ret
+	slices.SortFunc(ret, compareTargets)
+	return ret, unresolved
 }
 
-// ExternalDependencies returns the non-internal dependencies of this target (i.e. not "_target#tag" ones).
-func (target *BuildTarget) ExternalDependencies() []*BuildTarget {
+// ExternalDependencies returns the resolved dependencies of this target, with any internal
+// dependencies (i.e. "_target#tag" ones sharing this target's parent) flattened out to the
+// external targets they in turn depend on. Require/provide relationships are applied as in Dependencies,
+// as is the second return of any dependencies that aren't in the graph.
+//
+// TODO(peterebden): This is used in only one place (for coverage); determine if that is necessary and, if so, move it there.
+func (target *BuildTarget) ExternalDependencies(graph *BuildGraph) ([]*BuildTarget, []BuildLabel) {
 	target.mutex.RLock()
-	defer target.mutex.RUnlock()
-	ret := make(BuildTargets, 0, len(target.dependencies))
-	for _, deps := range target.dependencies {
-		for _, dep := range deps.deps {
-			if dep.Label.Parent() != target.Label {
+	labels := make([]BuildLabel, len(target.dependencies))
+	for i, dep := range target.dependencies {
+		labels[i] = dep.Label
+	}
+	target.mutex.RUnlock()
+	ret := make([]*BuildTarget, 0, len(labels))
+	var unresolved []BuildLabel
+	for _, l := range labels {
+		depTarget := graph.Target(l)
+		if depTarget == nil {
+			unresolved = append(unresolved, l)
+			continue
+		}
+		for _, provided := range depTarget.ProvideFor(target) {
+			dep := graph.Target(provided)
+			if dep == nil {
+				unresolved = append(unresolved, provided)
+			} else if dep.Label.Parent() != target.Label {
 				ret = append(ret, dep)
 			} else {
-				ret = append(ret, dep.ExternalDependencies()...)
+				deps, u := dep.ExternalDependencies(graph)
+				ret = append(ret, deps...)
+				unresolved = append(unresolved, u...)
 			}
 		}
 	}
-	sort.Sort(ret)
-	return ret
+	slices.SortFunc(ret, compareTargets)
+	return ret, unresolved
 }
 
-// BuildDependencies returns the build-time dependencies of this target (i.e. not data, internal nor source).
-func (target *BuildTarget) BuildDependencies() []*BuildTarget {
-	target.mutex.RLock()
-	defer target.mutex.RUnlock()
-	ret := make(BuildTargets, 0, len(target.dependencies))
-	for _, deps := range target.dependencies {
-		if !deps.data && !deps.internal && !deps.source {
-			for _, dep := range deps.deps {
-				ret = append(ret, dep)
+// BuildDependencies returns the build-time dependency labels of this target (i.e. not run-time dependencies, data, internal nor source).
+func (target *BuildTarget) BuildDependencyLabels() iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		for _, deps := range target.dependencies {
+			if !deps.Runtime && !deps.Data {
+				if !yield(deps.Label) {
+					break
+				}
 			}
 		}
 	}
-	sort.Sort(ret)
-	return ret
 }
 
 // ExportedDependencies returns any exported dependencies of this target.
-func (target *BuildTarget) ExportedDependencies() []BuildLabel {
-	target.mutex.RLock()
-	defer target.mutex.RUnlock()
-	ret := make(BuildLabels, 0, len(target.dependencies))
-	for _, info := range target.dependencies {
-		if info.exported {
-			ret = append(ret, *info.declared)
+func (target *BuildTarget) ExportedDependencies() iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		for _, deps := range target.dependencies {
+			if deps.Exported {
+				if !yield(deps.Label) {
+					break
+				}
+			}
 		}
 	}
-	return ret
 }
 
-// DependenciesFor returns the dependencies that relate to a given label.
-func (target *BuildTarget) DependenciesFor(label BuildLabel) []*BuildTarget {
-	target.mutex.RLock()
-	defer target.mutex.RUnlock()
-	return target.dependenciesFor(label)
-}
-
-func (target *BuildTarget) dependenciesFor(label BuildLabel) []*BuildTarget {
-	if info := target.dependencyInfo(label); info != nil {
-		return info.deps
-	} else if target.Label.Subrepo != "" && label.Subrepo == "" {
-		// Can implicitly use the target's subrepo.
-		label.Subrepo = target.Label.Subrepo
-		return target.dependenciesFor(label)
+// BuildDependencies returns the build-time dependencies of this target (i.e. not run-time dependencies, data, internal nor source).
+func (target *BuildTarget) BuildDependencies() iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		for _, deps := range target.dependencies {
+			if !deps.Runtime && !deps.Data && !deps.Internal && !deps.Source {
+				if !yield(deps.Label) {
+					break
+				}
+			}
+		}
 	}
-	return nil
 }
 
-// FinishBuild marks this target as having built.
-func (target *BuildTarget) FinishBuild() {
-	close(target.finishedBuilding)
+// RuntimeDependencies returns any run-time dependencies of this target.
+//
+// Although run-time dependencies are transitive, RuntimeDependencies only returns this target's direct run-time
+// dependencies. Use IterAllRuntimeDependencies to iterate over the target's run-time dependencies transitively.
+func (target *BuildTarget) RuntimeDependencies() iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		for _, deps := range target.dependencies {
+			if deps.Runtime {
+				if !yield(deps.Label) {
+					break
+				}
+			}
+		}
+	}
 }
 
-// WaitForBuild blocks until this target has finished building.
-func (target *BuildTarget) WaitForBuild(dependant BuildLabel) {
-	waitOnChan(target.finishedBuilding, "Still waiting on (target %v).WaitForBuild(dependant %v)", target.Label, dependant)
+// RuntimeAndDataDependencies returns the direct run-time and data dependencies of this target, i.e. everything
+// that has to be available when it's run or tested but not when it's built.
+// N.B. This is not the same as RuntimeDependencies, which is what the target declared as runtime_deps.
+func (target *BuildTarget) RuntimeAndDataDependencies() iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		for _, deps := range target.dependencies {
+			if deps.Runtime || deps.Data {
+				if !yield(deps.Label) {
+					break
+				}
+			}
+		}
+	}
+}
+
+// IterAllRuntimeDependencies returns an iterator over the transitive run-time dependencies of this target.
+// Require/provide relationships between pairs of targets are resolved as they are with build-time dependencies.
+func (target *BuildTarget) IterAllRuntimeDependencies(graph *BuildGraph) iter.Seq[BuildLabel] {
+	return func(yield func(BuildLabel) bool) {
+		done := map[BuildLabel]bool{}
+		var push func(*BuildTarget) bool
+		push = func(t *BuildTarget) bool {
+			if done[t.Label] {
+				return true
+			}
+			done[t.Label] = true
+			for _, dep := range t.runtimeDependencies {
+				depLabel, _ := dep.Label()
+				for _, providedDep := range graph.TargetOrDie(depLabel).ProvideFor(t) {
+					if !yield(providedDep) {
+						return false
+					}
+					if !push(graph.TargetOrDie(providedDep)) {
+						return false
+					}
+				}
+			}
+			// Include the run-time dependencies of data targets, but not the data targets themselves. (We needn't worry
+			// about data files here - they can't have run-time dependencies of their own.)
+			for _, data := range t.AllData() {
+				dataLabel, ok := data.Label()
+				if !ok {
+					continue
+				}
+				for _, providedDep := range graph.TargetOrDie(dataLabel).ProvideFor(t) {
+					if !push(graph.TargetOrDie(providedDep)) {
+						return false
+					}
+				}
+			}
+			if t.Debug != nil {
+				for _, data := range t.AllDebugData() {
+					dataLabel, ok := data.Label()
+					if !ok {
+						continue
+					}
+					for _, providedDep := range graph.TargetOrDie(dataLabel).ProvideFor(t) {
+						if !push(graph.TargetOrDie(providedDep)) {
+							return false
+						}
+					}
+				}
+			}
+			if t.RuntimeDependenciesFromSources || t.RuntimeDependenciesFromDependencies {
+				for _, dep := range t.dependencies {
+					// If required, include the run-time dependencies of sources, but not the sources themselves.
+					if t.RuntimeDependenciesFromSources && dep.Source {
+						for _, providedDep := range graph.TargetOrDie(dep.Label).ProvideFor(t) {
+							if !push(graph.TargetOrDie(providedDep)) {
+								return false
+							}
+						}
+					}
+					// If required, include the run-time dependencies of dependencies, but not the dependencies themselves.
+					if t.RuntimeDependenciesFromDependencies && !dep.Exported && !dep.Source && !dep.Internal && !dep.Runtime {
+						depTarget := graph.TargetOrDie(dep.Label)
+						for _, providedDep := range depTarget.ProvideFor(t) {
+							if !push(graph.TargetOrDie(providedDep)) {
+								return false
+							}
+						}
+						// Also include the run-time dependencies of the target's exported dependencies, but not the
+						// exported dependencies themselves.
+						for exportedDep := range depTarget.ExportedDependencies() {
+							for _, providedDep := range graph.TargetOrDie(exportedDep).ProvideFor(t) {
+								if !push(graph.TargetOrDie(providedDep)) {
+									return false
+								}
+							}
+						}
+					}
+				}
+			}
+			return true
+		}
+		push(target)
+	}
 }
 
 // DeclaredOutputs returns the outputs from this target's original declaration.
@@ -763,20 +856,40 @@ func (target *BuildTarget) DeclaredSourceNames() []string {
 	return ret
 }
 
-func (target *BuildTarget) filegroupOutputs(srcs []BuildInput) []string {
+// ResolveDependencySubrepo qualifies label with the target's subrepo if needed, returning the
+// resolved label and whether the target actually declares a dependency on it. This handles labels
+// (e.g. from command replacements like $(location :x)) that may be missing the subrepo the target
+// itself was built in, as happens when cross-compiling.
+func (target *BuildTarget) ResolveDependencySubrepo(label BuildLabel) (BuildLabel, bool) {
+	target.mutex.RLock()
+	defer target.mutex.RUnlock()
+	if target.dependencyInfo(label) != nil {
+		return label, true
+	}
+	if target.Label.Subrepo != "" && label.Subrepo == "" {
+		// Can implicitly use the target's subrepo.
+		label.Subrepo = target.Label.Subrepo
+		if target.dependencyInfo(label) != nil {
+			return label, true
+		}
+	}
+	return label, false
+}
+
+func (target *BuildTarget) filegroupOutputs(graph *BuildGraph, srcs []BuildInput) []string {
 	ret := make([]string, 0, len(srcs))
 	// Filegroups just re-output their inputs.
 	for _, src := range srcs {
 		if namedLabel, ok := src.(AnnotatedOutputLabel); ok {
 			// Bit of a hack, but this needs different treatment from either of the others.
-			for _, dep := range target.DependenciesFor(namedLabel.BuildLabel) {
-				ret = append(ret, dep.NamedOutputs(namedLabel.Annotation)...)
+			for _, dep := range graph.TargetOrDie(namedLabel.BuildLabel).ProvideFor(target) {
+				ret = append(ret, graph.TargetOrDie(dep).NamedOutputs(graph, namedLabel.Annotation)...)
 			}
 		} else if label, ok := src.nonOutputLabel(); !ok {
 			ret = append(ret, src.LocalPaths(nil)[0])
 		} else {
-			for _, dep := range target.DependenciesFor(label) {
-				ret = append(ret, dep.Outputs()...)
+			for _, dep := range graph.TargetOrDie(label).ProvideFor(target) {
+				ret = append(ret, graph.TargetOrDie(dep).Outputs(graph)...)
 			}
 		}
 	}
@@ -784,10 +897,10 @@ func (target *BuildTarget) filegroupOutputs(srcs []BuildInput) []string {
 }
 
 // Outputs returns a slice of all the outputs of this rule.
-func (target *BuildTarget) Outputs() []string {
+func (target *BuildTarget) Outputs(graph *BuildGraph) []string {
 	var ret []string
 	if target.IsFilegroup {
-		ret = target.filegroupOutputs(target.AllSources())
+		ret = target.filegroupOutputs(graph, target.AllSources())
 	} else {
 		// Must really copy the slice before sorting it ([:] is too shallow)
 		ret = make([]string, len(target.outputs))
@@ -803,8 +916,8 @@ func (target *BuildTarget) Outputs() []string {
 }
 
 // FullOutputs returns a slice of all the outputs of this rule with the target's output directory prepended.
-func (target *BuildTarget) FullOutputs() []string {
-	outs := target.Outputs()
+func (target *BuildTarget) FullOutputs(graph *BuildGraph) []string {
+	outs := target.Outputs(graph)
 	outDir := target.OutDir()
 	for i, out := range outs {
 		outs[i] = filepath.Join(outDir, out)
@@ -814,8 +927,8 @@ func (target *BuildTarget) FullOutputs() []string {
 
 // AllOutputs returns a slice of all the outputs of this rule, including any output directories.
 // Outs are passed through GetTmpOutput as appropriate.
-func (target *BuildTarget) AllOutputs() []string {
-	outs := target.Outputs()
+func (target *BuildTarget) AllOutputs(graph *BuildGraph) []string {
+	outs := target.Outputs(graph)
 	for i, out := range outs {
 		outs[i] = target.GetTmpOutput(out)
 	}
@@ -827,13 +940,13 @@ func (target *BuildTarget) AllOutputs() []string {
 
 // NamedOutputs returns a slice of all the outputs of this rule with a given name.
 // If the name is not declared by this rule it panics.
-func (target *BuildTarget) NamedOutputs(name string) []string {
+func (target *BuildTarget) NamedOutputs(graph *BuildGraph, name string) []string {
 	if target.IsFilegroup {
 		if target.NamedSources == nil {
 			return nil
 		}
 		if srcs, present := target.NamedSources[name]; present {
-			return target.filegroupOutputs(srcs)
+			return target.filegroupOutputs(graph, srcs)
 		}
 		return nil
 	}
@@ -896,7 +1009,7 @@ func (target *BuildTarget) SourcePaths(graph *BuildGraph, sources []BuildInput) 
 // sourcePaths returns the source paths for a single source.
 func (target *BuildTarget) sourcePaths(graph *BuildGraph, source BuildInput, f buildPathsFunc) []string {
 	if label, ok := source.nonOutputLabel(); ok {
-		ret := []string{}
+		var ret []string // nolint:prealloc
 		for _, providedLabel := range graph.TargetOrDie(label).ProvideFor(target) {
 			ret = append(ret, f(providedLabel, graph)...)
 		}
@@ -914,8 +1027,9 @@ func (target *BuildTarget) CanSee(state *BuildState, dep *BuildTarget) bool {
 // Returns an error if not, or nil if all's well.
 func (target *BuildTarget) CheckDependencyVisibility(state *BuildState) error {
 	for _, d := range target.dependencies {
-		dep := state.Graph.TargetOrDie(*d.declared)
-		if !target.CanSee(state, dep) {
+		if dep := state.Graph.Target(d.Label); dep == nil {
+			return fmt.Errorf("target %s (dependency of %s) not defined in build graph", d.Label, target)
+		} else if !target.CanSee(state, dep) {
 			return fmt.Errorf("Target %s isn't visible to %s", dep.Label, target.Label)
 		} else if dep.TestOnly && !target.IsTest() && !target.TestOnly {
 			if target.Label.isExperimental(state) {
@@ -930,9 +1044,9 @@ func (target *BuildTarget) CheckDependencyVisibility(state *BuildState) error {
 
 // CheckDuplicateOutputs checks if any of the outputs of this target duplicate one another.
 // Returns an error if so, or nil if all's well.
-func (target *BuildTarget) CheckDuplicateOutputs() error {
+func (target *BuildTarget) CheckDuplicateOutputs(graph *BuildGraph) error {
 	outputs := map[string]struct{}{}
-	for _, output := range target.Outputs() {
+	for _, output := range target.Outputs(graph) {
 		if _, present := outputs[output]; present {
 			return fmt.Errorf("Target %s declares output file %s multiple times", target.Label, output)
 		}
@@ -950,7 +1064,7 @@ func (target *BuildTarget) CheckTargetOwnsBuildOutputs(state *BuildState) error 
 		return nil
 	}
 
-	for _, output := range target.Outputs() {
+	for _, output := range target.Outputs(state.Graph) {
 		targetPackage := target.Label.PackageName
 		out := filepath.Join(targetPackage, output)
 
@@ -1054,26 +1168,10 @@ func (target *BuildTarget) HasDependency(label BuildLabel) bool {
 	return target.dependencyInfo(label) != nil
 }
 
-// resolveDependency resolves a particular dependency on a target.
-// TODO(jpoole): this is only used by tests: remove
-func (target *BuildTarget) resolveDependency(label BuildLabel, dep *BuildTarget) {
-	target.mutex.Lock()
-	defer target.mutex.Unlock()
-	info := target.dependencyInfo(label)
-	if info == nil {
-		target.dependencies = append(target.dependencies, depInfo{declared: &label})
-		info = &target.dependencies[len(target.dependencies)-1]
-	}
-	if dep != nil {
-		info.deps = append(info.deps, dep)
-	}
-	info.resolved = true
-}
-
 // dependencyInfo returns the information about a declared dependency, or nil if the target doesn't have it.
-func (target *BuildTarget) dependencyInfo(label BuildLabel) *depInfo {
+func (target *BuildTarget) dependencyInfo(label BuildLabel) *DeclaredDependency {
 	for i, info := range target.dependencies {
-		if *info.declared == label {
+		if info.Label == label {
 			return &target.dependencies[i]
 		}
 	}
@@ -1083,26 +1181,17 @@ func (target *BuildTarget) dependencyInfo(label BuildLabel) *depInfo {
 // IsSourceOnlyDep returns true if the given dependency was only declared on the srcs of the target.
 func (target *BuildTarget) IsSourceOnlyDep(label BuildLabel) bool {
 	info := target.dependencyInfo(label)
-	return info != nil && info.source
+	return info != nil && info.Source
 }
 
 // State returns the target's current state.
 func (target *BuildTarget) State() BuildTargetState {
-	return BuildTargetState(atomic.LoadInt32(&target.state))
+	return BuildTargetState(target.state.Load())
 }
 
 // SetState sets a target's current state.
 func (target *BuildTarget) SetState(state BuildTargetState) {
-	atomic.StoreInt32(&target.state, int32(state))
-}
-
-// SyncUpdateState oves the target's state from before to after via a lock.
-// Returns true if successful, false if not (which implies something else changed the state first).
-// The nature of our build graph ensures that most transitions are only attempted by
-// one thread simultaneously, but this one can be attempted by several at once
-// (eg. if a depends on b and c, which finish building simultaneously, they race to queue a).
-func (target *BuildTarget) SyncUpdateState(before, after BuildTargetState) bool {
-	return atomic.CompareAndSwapInt32(&target.state, int32(before), int32(after))
+	target.state.Store(int32(state))
 }
 
 // AddLabel adds the given label to this target if it doesn't already have it.
@@ -1276,7 +1365,7 @@ func (target *BuildTarget) addSource(sources []BuildInput, source BuildInput) []
 	}
 	// Add a dependency if this is not just a file.
 	if label, ok := source.Label(); ok {
-		target.AddMaybeExportedDependency(label, false, true, false)
+		target.AddMaybeExportedDependency(label, false, true, false, false)
 	}
 	return append(sources, source)
 }
@@ -1343,10 +1432,13 @@ func (target *BuildTarget) AddDebugTool(tool BuildInput) {
 
 // AllTestTools returns all the test tool paths for this rule.
 func (target *BuildTarget) AllTestTools() []BuildInput {
+	if target.Test == nil {
+		return nil
+	}
 	if target.Test.namedTools == nil {
 		return target.Test.tools
 	}
-	return target.allBuildInputs(target.Test.tools, target.Test.namedTools)
+	return combinedBuildInputs(target.Test.tools, target.Test.namedTools)
 }
 
 // NamedTestTools returns all named test tools
@@ -1362,15 +1454,14 @@ func (target *BuildTarget) AllDebugTools() []BuildInput {
 	if target.Debug.namedTools == nil {
 		return target.Debug.tools
 	}
-	return target.allBuildInputs(target.Debug.tools, target.Debug.namedTools)
+	return combinedBuildInputs(target.Debug.tools, target.Debug.namedTools)
 }
 
 // AddDatum adds a new item of data to the target.
 func (target *BuildTarget) AddDatum(datum BuildInput) {
 	target.Data = append(target.Data, datum)
 	if label, ok := datum.Label(); ok {
-		target.AddDependency(label)
-		target.dependencyInfo(label).data = true
+		target.addDataDependency(label)
 	}
 }
 
@@ -1381,8 +1472,7 @@ func (target *BuildTarget) AddNamedDatum(name string, datum BuildInput) {
 	}
 	target.NamedData[name] = append(target.NamedData[name], datum)
 	if label, ok := datum.Label(); ok {
-		target.AddDependency(label)
-		target.dependencyInfo(label).data = true
+		target.addDataDependency(label)
 	}
 }
 
@@ -1393,8 +1483,7 @@ func (target *BuildTarget) AddDebugDatum(datum BuildInput) {
 	}
 	target.Debug.data = append(target.Debug.data, datum)
 	if label, ok := datum.Label(); ok {
-		target.AddDependency(label)
-		target.dependencyInfo(label).data = true
+		target.addDataDependency(label)
 	}
 }
 
@@ -1408,8 +1497,16 @@ func (target *BuildTarget) AddDebugNamedDatum(name string, datum BuildInput) {
 	}
 	target.Debug.namedData[name] = append(target.Debug.namedData[name], datum)
 	if label, ok := datum.Label(); ok {
+		target.addDataDependency(label)
+	}
+}
+
+// addDataDependency adds a dependency for a data label. It's only marked as data if the target doesn't
+// already depend on it in some other way, otherwise it'd stop being a build-time dependency.
+func (target *BuildTarget) addDataDependency(label BuildLabel) {
+	if target.dependencyInfo(label) == nil {
 		target.AddDependency(label)
-		target.dependencyInfo(label).data = true
+		target.dependencyInfo(label).Data = true
 	}
 }
 
@@ -1517,21 +1614,48 @@ func (target *BuildTarget) getCommand(state *BuildState, commands map[string]str
 	return highestCommand
 }
 
+// AllBuildInputs returns yields over the inputs for this target.
+func (target *BuildTarget) AllBuildInputs() iter.Seq[BuildInput] {
+	return func(yield func(BuildInput) bool) {
+		for _, src := range target.AllSources() {
+			if !yield(src) {
+				return
+			}
+		}
+		for _, data := range target.AllData() {
+			if !yield(data) {
+				return
+			}
+		}
+		for _, tool := range target.AllTools() {
+			if !yield(tool) {
+				return
+			}
+		}
+	}
+}
+
 // AllSources returns all the sources of this rule.
 func (target *BuildTarget) AllSources() []BuildInput {
 	if target.NamedSources == nil {
 		return target.Sources
 	}
-	return target.allBuildInputs(target.Sources, target.NamedSources)
+	return combinedBuildInputs(target.Sources, target.NamedSources)
 }
 
-func (target *BuildTarget) allBuildInputs(unnamed []BuildInput, named map[string][]BuildInput) []BuildInput {
-	ret := unnamed
+// combinedBuildInputs combines the unnamed inputs and the values of named inputs into one slice.
+func combinedBuildInputs(unnamed []BuildInput, named map[string][]BuildInput) []BuildInput {
 	keys := make([]string, 0, len(named))
-	for k := range named {
+	size := 0
+	for k, vals := range named {
 		keys = append(keys, k)
+		size += len(vals)
 	}
 	sort.Strings(keys)
+
+	size += len(unnamed)
+	ret := make([]BuildInput, 0, size)
+	ret = append(ret, unnamed...)
 	for _, k := range keys {
 		ret = append(ret, named[k]...)
 	}
@@ -1583,7 +1707,7 @@ func (target *BuildTarget) AllData() []BuildInput {
 		return target.Data
 	}
 
-	return target.allBuildInputs(target.Data, target.NamedData)
+	return combinedBuildInputs(target.Data, target.NamedData)
 }
 
 // AllDebugData returns all the data for debugging this rule.
@@ -1594,7 +1718,7 @@ func (target *BuildTarget) AllDebugData() []BuildInput {
 	if target.Debug.namedData == nil {
 		return target.Debug.data
 	}
-	return target.allBuildInputs(target.Debug.data, target.Debug.namedData)
+	return combinedBuildInputs(target.Debug.data, target.Debug.namedData)
 }
 
 // DebugData returns unnamed data for debugging this rule.
@@ -1618,7 +1742,7 @@ func (target *BuildTarget) AllTools() []BuildInput {
 	if target.namedTools == nil {
 		return target.Tools
 	}
-	return target.allBuildInputs(target.Tools, target.namedTools)
+	return combinedBuildInputs(target.Tools, target.namedTools)
 }
 
 // ToolNames returns an ordered list of tool names.
@@ -1642,7 +1766,7 @@ func (target *BuildTarget) AllNamedTools() map[string][]BuildInput {
 
 // AddDependency adds a dependency to this target. It deduplicates against any existing deps.
 func (target *BuildTarget) AddDependency(dep BuildLabel) {
-	target.AddMaybeExportedDependency(dep, false, false, false)
+	target.AddMaybeExportedDependency(dep, false, false, false, false)
 }
 
 // HintDependencies allocates space for at least the given number of dependencies without reallocating.
@@ -1651,18 +1775,31 @@ func (target *BuildTarget) HintDependencies(n int) {
 }
 
 // AddMaybeExportedDependency adds a dependency to this target which may be exported. It deduplicates against any existing deps.
-func (target *BuildTarget) AddMaybeExportedDependency(dep BuildLabel, exported, source, internal bool) {
+func (target *BuildTarget) AddMaybeExportedDependency(dep BuildLabel, exported, source, internal, runtime bool) {
 	if dep == target.Label {
 		log.Fatalf("Attempted to add %s as a dependency of itself.\n", dep)
 	}
+	if runtime {
+		if !target.IsBinary {
+			log.Fatalf("%s: output must be marked as binary to have run-time dependencies", target.String())
+		}
+		target.runtimeDependencies = append(target.runtimeDependencies, dep)
+	}
 	info := target.dependencyInfo(dep)
 	if info == nil {
-		target.dependencies = append(target.dependencies, depInfo{declared: &dep, exported: exported, source: source, internal: internal})
+		target.dependencies = append(target.dependencies, DeclaredDependency{
+			Label:    dep,
+			Exported: exported,
+			Source:   source,
+			Internal: internal,
+			Runtime:  runtime,
+		})
 	} else {
-		info.exported = info.exported || exported
-		info.source = info.source && source
-		info.internal = info.internal && internal
-		info.data = false // It's not *only* data any more.
+		info.Exported = info.Exported || exported
+		info.Source = info.Source && source
+		info.Internal = info.Internal && internal
+		info.Runtime = info.Runtime && runtime
+		info.Data = false // It's not *only* data any more.
 	}
 }
 
@@ -1671,6 +1808,8 @@ func (target *BuildTarget) IsTool(tool BuildLabel) bool {
 	if target.isTool(tool, target.Tools, target.namedTools) {
 		return true
 	} else if target.Test != nil && target.isTool(tool, target.Test.tools, target.Test.namedTools) {
+		return true
+	} else if target.Debug != nil && target.isTool(tool, target.Debug.tools, target.Debug.namedTools) {
 		return true
 	}
 	return false
@@ -1694,7 +1833,7 @@ func (target *BuildTarget) isTool(tool BuildLabel, tools []BuildInput, namedTool
 }
 
 // toolPath returns a path to this target when used as a tool.
-func (target *BuildTarget) toolPath(abs bool, namedOutput string) string {
+func (target *BuildTarget) toolPath(graph *BuildGraph, abs bool, namedOutput string) string {
 	outToolPath := func(outputs ...string) string {
 		ret := make([]string, len(outputs))
 		for i, o := range outputs {
@@ -1716,7 +1855,7 @@ func (target *BuildTarget) toolPath(abs bool, namedOutput string) string {
 		}
 		panic(fmt.Sprintf("%v has no named output or entry point %v", target.Label, namedOutput))
 	}
-	return outToolPath(target.Outputs()...)
+	return outToolPath(target.Outputs(graph)...)
 }
 
 // AddOutput adds a new output to the target if it's not already there.
@@ -1750,7 +1889,7 @@ func (target *BuildTarget) AddEntryPoint(name, output string) {
 	if target.EntryPoints == nil {
 		target.EntryPoints = make(map[string]string)
 	}
-	if target.NamedOutputs(name) != nil {
+	if _, present := target.namedOutputs[name]; present {
 		panic(fmt.Sprintf("%v already has a named output named %v; entry points may not have the same name as a named output", target.Label, name))
 	}
 	if target.IsFilegroup && target.NamedSources[name] != nil {
@@ -1940,15 +2079,51 @@ func (target *BuildTarget) CheckLicences(config *Configuration) (string, error) 
 	return "", nil
 }
 
-// BuildTargets makes a slice of build targets sortable by their labels.
-type BuildTargets []*BuildTarget
+// compareTargets compares two build targets by their labels (suitable for using with slices.SortFunc)
+func compareTargets(a, b *BuildTarget) int {
+	return a.Label.Compare(b.Label)
+}
 
-func (slice BuildTargets) Len() int {
-	return len(slice)
+const sourceListFileDir = "_plz"
+const sourceListFileNamedDir = "named_srcs"
+
+type SourceListFile struct {
+	Dirname  string
+	Filename string
+	Content  []byte
 }
-func (slice BuildTargets) Less(i, j int) bool {
-	return slice[i].Label.Less(slice[j].Label)
-}
-func (slice BuildTargets) Swap(i, j int) {
-	slice[i], slice[j] = slice[j], slice[i]
+
+func (target *BuildTarget) SourceListFiles(graph *BuildGraph) iter.Seq[*SourceListFile] {
+	return func(yield func(*SourceListFile) bool) {
+		sources := target.AllSourcePaths(graph)
+
+		if !yield(&SourceListFile{
+			Dirname:  sourceListFileDir,
+			Filename: "srcs",
+			Content:  []byte(strings.Join(sources, "\n")),
+		}) {
+			return
+		}
+
+		if len(sources) == 1 {
+			if !yield(&SourceListFile{
+				Dirname:  sourceListFileDir,
+				Filename: "src",
+				Content:  []byte(sources[0]),
+			}) {
+				return
+			}
+		}
+
+		for name, srcs := range target.NamedSources {
+			paths := target.SourcePaths(graph, srcs)
+			if !yield(&SourceListFile{
+				Dirname:  path.Join(sourceListFileDir, sourceListFileNamedDir),
+				Filename: name,
+				Content:  []byte(strings.Join(paths, "\n")),
+			}) {
+				return
+			}
+		}
+	}
 }

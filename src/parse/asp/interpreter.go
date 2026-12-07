@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"path"
 	"path/filepath"
-	"reflect"
-	"runtime/debug"
+	"regexp"
 	"runtime/pprof"
 	"strings"
 	"sync"
@@ -28,24 +28,39 @@ type interpreter struct {
 	configsMutex sync.RWMutex
 
 	breakpointMutex sync.Mutex
-	limiter         semaphore
+	limiter         *limiter
 
 	stringMethods, dictMethods, configMethods map[string]*pyFunc
+
+	regexCache *cmap.Map[string, *regexp.Regexp]
+
+	pluginConfigs    map[pluginConfigKey]pyFrozenDict
+	pluginConfigLock sync.RWMutex
+
+	// packageMetadata store scope level metadata for each package.
+	packageMetadata *cmap.Map[core.BuildLabel, scopeMetadata]
+
+	callbacks Callbacks
 }
 
 // newInterpreter creates and returns a new interpreter instance.
 // It loads all the builtin rules at this point.
-func newInterpreter(state *core.BuildState, p *Parser) *interpreter {
+func newInterpreter(state *core.BuildState, p *Parser, callbacks Callbacks) *interpreter {
 	s := &scope{
 		ctx:    context.Background(),
 		state:  state,
 		locals: map[string]pyObject{},
 	}
+	s.metadata = &noopScopeMetadata{}
+
 	i := &interpreter{
-		scope:   s,
-		parser:  p,
-		configs: map[*core.BuildState]*pyConfig{},
-		limiter: make(semaphore, state.Config.Parse.NumThreads),
+		scope:         s,
+		parser:        p,
+		configs:       map[*core.BuildState]*pyConfig{},
+		limiter:       newLimiter(state.Config.Parse.NumThreads),
+		regexCache:    cmap.New[string, *regexp.Regexp](cmap.SmallShardCount, cmap.XXHash),
+		pluginConfigs: map[pluginConfigKey]pyFrozenDict{},
+		callbacks:     callbacks,
 	}
 	// If we're creating an interpreter for a subrepo, we should share the subinclude cache.
 	if p.interpreter != nil {
@@ -55,6 +70,11 @@ func newInterpreter(state *core.BuildState, p *Parser) *interpreter {
 		i.subincludes = cmap.NewErrMap[string, pyDict](cmap.SmallShardCount, cmap.XXHash, i.limiter)
 		i.asts = cmap.NewErrMap[string, []*Statement](cmap.SmallShardCount, cmap.XXHash, i.limiter)
 	}
+
+	if state.ParseMetadata {
+		i.packageMetadata = cmap.New[core.BuildLabel, scopeMetadata](cmap.SmallShardCount, core.HashBuildLabel)
+	}
+
 	s.interpreter = i
 	s.LoadSingletons(state)
 	return i
@@ -83,7 +103,7 @@ func (i *interpreter) getConfig(state *core.BuildState) *pyConfig {
 
 // LoadBuiltins loads a set of builtins from a file, optionally with its contents.
 func (i *interpreter) LoadBuiltins(filename string, contents []byte, statements []*Statement) error {
-	s := i.scope.NewScope(filename, 0)
+	s := i.scope.NewScope(filename)
 	// Gentle hack - attach the native code once we have loaded the correct file.
 	// Needs to be after this file is loaded but before any of the others that will
 	// use functions from it.
@@ -125,7 +145,9 @@ func (i *interpreter) loadBuiltinStatements(s *scope, statements []*Statement, e
 }
 
 func (i *interpreter) preloadSubincludes(s *scope) error {
-	// We should have ensured these targets are downloaded by this point in `parse_step.go`
+	// N.B. These come from the scope's state, not ours; a package in a subrepo preloads whatever that
+	//      subrepo's config asks for, which isn't the same set as the host repo's.
+	//      The driver has ensured these are built before letting us start on this package.
 	for _, label := range s.state.GetPreloadedSubincludes() {
 		if err := i.preloadSubinclude(s, label); err != nil {
 			return err
@@ -148,18 +170,19 @@ func (i *interpreter) preloadSubinclude(s *scope, label core.BuildLabel) (err er
 		subrepo := s.state.Graph.SubrepoOrDie(t.Label.Subrepo)
 		includeState = subrepo.State
 	}
-
+	s.recordSubinclude(label)
 	s.interpreter.loadPluginConfig(s, includeState)
-	for _, out := range t.FullOutputs() {
-		s.SetAll(s.interpreter.Subinclude(s, out, t.Label, true), false)
+	for _, out := range t.FullOutputs(s.state.Graph) {
+		globals := s.interpreter.Subinclude(s, out, t.Label, true)
+		s.SetAllWithOrigin(globals, false, &t.Label)
 	}
 	return nil
 }
 
 // interpretAll runs a series of statements in the scope of the given package.
 // The first return value is for testing only.
-func (i *interpreter) interpretAll(pkg *core.Package, forLabel, dependent *core.BuildLabel, mode core.ParseMode, statements []*Statement) (*scope, error) {
-	s := i.scope.NewPackagedScope(pkg, mode, 1)
+func (i *interpreter) interpretAll(ctx context.Context, pkg *core.Package, forLabel, dependent *core.BuildLabel, statements []*Statement) (*scope, error) {
+	s := i.scope.NewPackagedScope(ctx, pkg, 1)
 	s.config = i.getConfig(s.state).Copy()
 
 	// Config needs a little separate tweaking.
@@ -176,7 +199,11 @@ func (i *interpreter) interpretAll(pkg *core.Package, forLabel, dependent *core.
 		defer pprof.SetGoroutineLabels(old)
 	}
 
-	if !mode.IsPreload() {
+	// If we're being parsed on behalf of resolving preloads then we mustn't apply them; they aren't built
+	// yet, and waiting for them would mean waiting on the thing that's waiting on us.
+	// N.B. We check the argument rather than s.ctx; scopes get captured by things that outlive the chain
+	//      they were created on, so only the context we were handed describes what we're actually doing.
+	if !core.IsPreloading(ctx) {
 		if err := i.preloadSubincludes(s); err != nil {
 			return nil, err
 		}
@@ -196,7 +223,6 @@ func handleErrors(r interface{}) (err error) {
 	} else {
 		err = fmt.Errorf("%s", r)
 	}
-	log.Debug("%v:\n %s", err, debug.Stack())
 	return
 }
 
@@ -221,11 +247,14 @@ func (i *interpreter) Subinclude(pkgScope *scope, path string, label core.BuildL
 			return nil, err
 		}
 
-		mode := pkgScope.mode
-		if preload {
-			mode |= core.ParseModeForPreload
-		}
-		s := i.scope.NewScope(path, mode)
+		// N.B. This hangs off the interpreter's root scope so it sees the builtins rather than the
+		//      caller's locals, but the work belongs to the caller's chain, so it takes their context.
+		s := i.scope.newScope(pkgScope.ctx, nil, path, 0)
+		s.Preload = preload
+		// Whether this file gets preloads applied to it. Not if it is itself a preload, and not if we're
+		// resolving preloads at all - they aren't available yet, and reaching for one here would wait on
+		// a subinclude that the resolution we're part of is itself waiting to finish.
+		applyPreloads := !preload && !core.IsPreloading(pkgScope.ctx)
 
 		s.state = pkgScope.state
 		// Scope needs a local version of CONFIG
@@ -233,7 +262,7 @@ func (i *interpreter) Subinclude(pkgScope *scope, path string, label core.BuildL
 		s.Set("CONFIG", s.config)
 		s.subincludeLabel = &label
 
-		if !mode.IsPreload() {
+		if applyPreloads {
 			if err := i.preloadSubincludes(s); err != nil {
 				return nil, err
 			}
@@ -245,7 +274,7 @@ func (i *interpreter) Subinclude(pkgScope *scope, path string, label core.BuildL
 		}
 		return locals, nil
 	})
-	pkgScope.Assert(err == nil, "failed to subinclude %s: %s", label, err)
+	pkgScope.Assert(err == nil, "failed to subinclude %s: %w", label, err)
 	return globals
 }
 
@@ -299,13 +328,26 @@ type scope struct {
 	pkg             *core.Package
 	subincludeLabel *core.BuildLabel // If set, label of the subinclude we're currently interpreting
 	parsingFor      *parseTarget
-	parent          *scope
-	locals          pyDict
-	config          *pyConfig
-	globber         *fs.Globber
+	// parent points to the lexical parent of this scope. It is used for variable resolution
+	// and is nil for the root scope.
+	parent  *scope
+	locals  pyDict
+	config  *pyConfig
+	globber *fs.Globber
 	// True if this scope is for a pre- or post-build callback.
 	Callback bool
-	mode     core.ParseMode
+	metadata scopeMetadata
+	// True if this scope is from a preloaded subinclude
+	Preload bool
+}
+
+// recordSubinclude records a subinclude onto the build graph
+func (s *scope) recordSubinclude(subinclude core.BuildLabel) {
+	if s.pkg != nil {
+		s.state.Graph.AddSubinclude(s.pkg.Label(), subinclude)
+	} else if s.subincludeLabel != nil {
+		s.state.Graph.AddSubinclude(*s.subincludeLabel, subinclude)
+	}
 }
 
 // parseAnnotatedLabelInPackage similarly to parseLabelInPackage, parses the label contextualising it to the provided
@@ -393,25 +435,31 @@ func (s *scope) subincludePackage() *core.Package {
 			return pkg
 		}
 		// We're probably doing a local subinclude so the package isn't ready yet
-		return core.NewPackageSubrepo(s.subincludeLabel.PackageName, s.subincludeLabel.Subrepo)
+		return core.NewPackage(s.subincludeLabel.PackageName, core.WithPackageSubrepo(s.subincludeLabel.Subrepo))
 	}
 	return nil
 }
 
-// NewScope creates a new child scope of this one.
-func (s *scope) NewScope(filename string, mode core.ParseMode) *scope {
-	return s.newScope(s.pkg, mode, filename, 0)
+// NewScope creates a new child scope of this one, continuing on the same context.
+// Use newScope for more control, e.g. if you need to supply a different context because your parse is no longer
+// within the same functional scope.
+func (s *scope) NewScope(filename string) *scope {
+	return s.newScope(s.ctx, s.pkg, filename, 0)
 }
 
 // NewPackagedScope creates a new child scope of this one pointing to the given package.
 // hint is a size hint for the new set of locals.
-func (s *scope) NewPackagedScope(pkg *core.Package, mode core.ParseMode, hint int) *scope {
-	return s.newScope(pkg, mode, pkg.Filename, hint)
+func (s *scope) NewPackagedScope(ctx context.Context, pkg *core.Package, hint int) *scope {
+	newScope := s.newScope(ctx, pkg, pkg.Filename, hint)
+	// Since we only want to track metadata for new top level packaged scopes, we explicitly add it here
+	// after creation.
+	newScope.metadata = newScope.getOrNewMetadata(pkg)
+	return newScope
 }
 
-func (s *scope) newScope(pkg *core.Package, mode core.ParseMode, filename string, hint int) *scope {
+func (s *scope) newScope(ctx context.Context, pkg *core.Package, filename string, hint int) *scope {
 	s2 := &scope{
-		ctx:         s.ctx,
+		ctx:         ctx,
 		filename:    filename,
 		interpreter: s.interpreter,
 		state:       s.state,
@@ -421,7 +469,10 @@ func (s *scope) newScope(pkg *core.Package, mode core.ParseMode, filename string
 		locals:      make(pyDict, hint),
 		config:      s.config,
 		Callback:    s.Callback,
-		mode:        mode,
+		// We only track metadata at the top level scope created with [scope.NewPackagedScope]; Every
+		// other child scope or non-packaged (e.g. subincludes) defaults to a noop implementation.
+		metadata: &noopScopeMetadata{},
+		Preload:  s.Preload,
 	}
 	if pkg != nil && pkg.Subrepo != nil && pkg.Subrepo.State != nil {
 		s2.state = pkg.Subrepo.State
@@ -453,6 +504,7 @@ func (s *scope) NAssert(condition bool, msg string, args ...interface{}) {
 // It panics if the variable is not defined.
 func (s *scope) Lookup(name string) pyObject {
 	if obj, present := s.locals[name]; present {
+		s.metadata.pushSymbol(name, s.metadata.origin(s, name))
 		return obj
 	} else if s.parent != nil {
 		return s.parent.Lookup(name)
@@ -476,6 +528,11 @@ func (s *scope) Set(name string, value pyObject) {
 // SetAll sets all contents of the given dict in this scope.
 // Optionally it can filter to just public objects (i.e. those not prefixed with an underscore)
 func (s *scope) SetAll(d pyDict, publicOnly bool) {
+	s.SetAllWithOrigin(d, publicOnly, nil)
+}
+
+// SetAllWithOrigin is like SetAll but also records the origin label for all variables.
+func (s *scope) SetAllWithOrigin(d pyDict, publicOnly bool, origin *core.BuildLabel) {
 	for k, v := range d {
 		if k == "CONFIG" {
 			// Special case; need to merge config entries rather than overwriting the entire object.
@@ -484,6 +541,9 @@ func (s *scope) SetAll(d pyDict, publicOnly bool) {
 			s.config.Merge(c)
 		} else if !publicOnly || k[0] != '_' {
 			s.locals[k] = v
+			if origin != nil {
+				s.metadata.setSymbolOrigin(k, *origin)
+			}
 		}
 	}
 }
@@ -521,23 +581,24 @@ func (s *scope) interpretStatements(statements []*Statement) pyObject {
 		}
 	}()
 	for _, stmt = range statements {
+		s.metadata.setCursor(stmt)
+		checkpoint := s.metadata.checkpoint()
+
+		var ret pyObject
 		if stmt.FuncDef != nil {
 			s.Set(stmt.FuncDef.Name, newPyFunc(s, stmt.FuncDef))
 		} else if stmt.If != nil {
-			if ret := s.interpretIf(stmt.If); ret != nil {
-				return ret
-			}
+			ret = s.interpretIf(stmt.If)
 		} else if stmt.For != nil {
-			if ret := s.interpretFor(stmt.For); ret != nil {
-				return ret
-			}
+			ret = s.interpretFor(stmt.For)
 		} else if stmt.Return != nil {
 			if len(stmt.Return.Values) == 0 {
-				return None
+				ret = None
 			} else if len(stmt.Return.Values) == 1 {
-				return s.interpretExpression(stmt.Return.Values[0])
+				ret = s.interpretExpression(stmt.Return.Values[0])
+			} else {
+				ret = pyList(s.evaluateExpressions(stmt.Return.Values))
 			}
-			return pyList(s.evaluateExpressions(stmt.Return.Values))
 		} else if stmt.Ident != nil {
 			s.interpretIdentStatement(stmt.Ident)
 		} else if stmt.Assert != nil {
@@ -555,14 +616,21 @@ func (s *scope) interpretStatements(statements []*Statement) pyObject {
 			s.interpretExpression(stmt.Literal)
 		} else if stmt.Continue {
 			// This is definitely awkward since we need to control a for loop that's happening in a function outside this scope.
-			return continueIteration
+			ret = continueIteration
 		} else if stmt.Break {
 			// Similar to above, although CPython does do this the same way...
-			return stopIteration
+			ret = stopIteration
 		} else if stmt.Pass {
-			continue // Nothing to do...
+			// Nothing to do...
 		} else {
 			s.Error("Unknown statement") // Shouldn't happen, amirite?
+		}
+
+		s.metadata.registerBuildStatement(s.pkg, stmt)
+		s.metadata.restore(checkpoint)
+
+		if ret != nil {
+			return ret
 		}
 	}
 	return nil
@@ -584,10 +652,10 @@ func (s *scope) interpretFor(stmt *ForStatement) pyObject {
 	for li := range s.iterable(&stmt.Expr) {
 		s.unpackNames(stmt.Names, li)
 		if ret := s.interpretStatements(stmt.Statements); ret != nil {
-			switch ret {
-			case continueIteration:
+			if ret == continueIteration {
 				continue
-			case stopIteration:
+			}
+			if ret == stopIteration {
 				break
 			}
 			return ret
@@ -661,9 +729,9 @@ func (s *scope) interpretOp(obj pyObject, op OpExpression) pyObject {
 	case Not:
 		return s.negate(obj)
 	case Equal:
-		return newPyBool(reflect.DeepEqual(obj, s.interpretExpression(op.Expr)))
+		return newPyBool(obj.Equals(s.interpretExpression(op.Expr)))
 	case NotEqual:
-		return newPyBool(!reflect.DeepEqual(obj, s.interpretExpression(op.Expr)))
+		return newPyBool(!obj.Equals(s.interpretExpression(op.Expr)))
 	case Is:
 		return s.interpretIs(obj, op)
 	case IsNot:
@@ -705,7 +773,7 @@ func (s *scope) interpretJoin(base string, list *List) pyObject {
 	}
 	// Has a comprehension. Note that there is only ever one level; by the anecdata, two-level ones
 	// are rare in this context so not worth worrying about here.
-	cs := s.NewScope(s.filename, s.mode)
+	cs := s.NewScope(s.filename)
 	it := s.iterable(list.Comprehension.Expr)
 	first := true
 	cs.evaluateComprehension(it, list.Comprehension, func(li pyObject) {
@@ -928,7 +996,7 @@ func (s *scope) interpretList(expr *List) pyList {
 	if expr.Comprehension == nil {
 		return pyList(s.evaluateExpressions(expr.Values))
 	}
-	cs := s.NewScope(s.filename, s.mode)
+	cs := s.NewScope(s.filename)
 	it, l := s.iterableLen(expr.Comprehension.Expr)
 	ret := make(pyList, 0, l)
 	cs.evaluateComprehension(it, expr.Comprehension, func(li pyObject) {
@@ -949,7 +1017,7 @@ func (s *scope) interpretDict(expr *Dict) pyObject {
 		}
 		return d
 	}
-	cs := s.NewScope(s.filename, s.mode)
+	cs := s.NewScope(s.filename)
 	it, l := s.iterableLen(expr.Comprehension.Expr)
 	ret := make(pyDict, l)
 	cs.evaluateComprehension(it, expr.Comprehension, func(li pyObject) {
@@ -1073,6 +1141,22 @@ func (s *scope) Constant(expr *Expression) pyObject {
 	return nil
 }
 
+// CurrentBuildStatement creates a provider for getting a BuildStatement from the statement
+// that is being currently interpreted. A closure is used to avoid unnecessary computation when the
+// metadata is not being tracked.
+func (s *scope) CurrentBuildStatement() core.BuildStatementProvider {
+	return func() core.BuildStatement {
+		// We lookup the package metadata from the interpreter table no matter how deep we are in the
+		// call stack. We do this for a few reasons:
+		// - to avoid maintaining a caller reference in the scope and using the package as the identifier;
+		// - to avoid a recursive lookup from leaf scopes to the top level package scope. This would likely involve traversing method call scopes generated from subincluded packages;
+		// - enforce the consistency attribute that only one scope metadata exists per package.
+		meta := s.interpreter.packageMetadata.Get(s.pkg.Label())
+		s.NAssert(meta.cursor() == nil, "Cursor is not pointing to a statement")
+		return NewBuildStatement(meta.cursor())
+	}
+}
+
 // pkgFilename returns the filename of the current package, or the empty string if there is none.
 func (s *scope) pkgFilename() string {
 	if s.pkg != nil {
@@ -1080,3 +1164,247 @@ func (s *scope) pkgFilename() string {
 	}
 	return ""
 }
+
+// getOrNewMetadata creates and returns a initialized scopeMetadata instance, or pulls an existing
+// metadata instance for that package from the interpreter package metadata table. It will return
+// a no-op implementation if we simply want to skip tracking for a certain scope.
+func (s *scope) getOrNewMetadata(pkg *core.Package) scopeMetadata {
+	// Skip metadata tracking if:
+	// 1. state.ParseMetadata flag is disabled;
+	// 2. Not interpreting a package (e.g. in subincluded targets)
+	// 3. Any external/remote subrepos.
+	// For 2 and 3, the current uses cases for this metadata (e.g. export) don't process these, so we
+	// avoid tracking to save CPU and memory. That could be easily updated if we decide tracking these
+	// is required.
+	if pkg == nil || !s.state.ParseMetadata || pkg.Subrepo.IsExternal() {
+		return &noopScopeMetadata{}
+	}
+
+	var meta scopeMetadata = &trackingScopeMetadata{
+		// symbolOrigins is lazy initialized in [trackingScopeMetadata.setSymbolOrigin]
+		symbolStack: []trackedSymbol{},
+	}
+	label := pkg.Label()
+	if !s.interpreter.packageMetadata.Add(label, meta) {
+		meta = s.interpreter.packageMetadata.Get(label)
+	}
+	return meta
+}
+
+// getPackageMetadata returns the metadata for that current scope's package.
+func (s *scope) getPackageMetadata() scopeMetadata {
+	if s.pkg == nil || !s.state.ParseMetadata {
+		return &noopScopeMetadata{}
+	}
+	meta := s.interpreter.packageMetadata.Get(s.pkg.Label())
+	if meta == nil {
+		// This can happen for packages we decided to return a noop implementation in
+		// [scope.getOrNewMetadata] and avoided adding to the map due to the unnecessary overhead, it
+		// should translate into a [noopScopeMetadata].
+		return &noopScopeMetadata{}
+	}
+	return meta
+}
+
+// metadataRegisterFiles adds the files to the scope's package metadata.
+func (s *scope) metadataRegisterFiles(rootPath string, files []string) {
+	s.getPackageMetadata().pushFiles(rootPath, files)
+}
+
+// metadataRegisterSubincludes adds the subincluded labels to the scope's package metadata.
+func (s *scope) metadataRegisterSubincludes(labels core.BuildLabels) {
+	s.getPackageMetadata().pushSubincludes(labels)
+}
+
+// scopeMetadata defines an interface for tracking evaluation metadata (such as AST cursor position
+// and symbol subinclude origins) across interpreter scopes.
+// This is optionally used for operations (e.g. export) that require more details on the relation
+// between targets and statements. The no-op implementation should be used for most operations to
+// avoid any computational overhead.
+type scopeMetadata interface {
+	// cursor returns the statement currently being interpreted.
+	cursor() *Statement
+	// origin returns the origin of a symbol given its name. This translates into the label of the
+	// subincluded target which caused that symbol to be loaded into scope. Returns nil if the
+	// symbol is local (defined in the package), preloaded or not tracked.
+	origin(scope *scope, name string) *core.BuildLabel
+	// setCursor registers the statement currently being interpreted.
+	setCursor(stmt *Statement)
+	// registerBuildStatement registers a new Build Statement in the given package. It will also
+	// register the required dependencies for interpreting that statement by looking up the required
+	// origins in the symbol stack.
+	registerBuildStatement(pkg *core.Package, stmt *Statement)
+	// setSymbolOrigin registers the subinclude origin label for a defined symbol.
+	setSymbolOrigin(name string, origin core.BuildLabel)
+	// checkpoint returns a checkpoint for the current tracking stacks.
+	checkpoint() metadataStackCheckpoint
+	// restore truncates the tracking stacks to the specified lengths from the checkpoint.
+	restore(cp metadataStackCheckpoint)
+	// pushSymbol pushes a symbol name and its subinclude origin onto the active tracking stack.
+	pushSymbol(name string, origin *core.BuildLabel)
+	// pushFiles pushes a slice of filenames onto the active tracking stack.
+	pushFiles(rootPath string, filenames []string)
+	// pushSubincludes pushes a label onto the tracking stack for subincludes.
+	pushSubincludes(labels core.BuildLabels)
+}
+
+// trackingScopeMetadata implements the interface [scopeMetadata].
+type trackingScopeMetadata struct {
+	// stmtCursor points to the statement currently being interpreted.
+	stmtCursor *Statement
+	// symbolOrigins tracks the subinclude label that each symbol was originally defined in.
+	symbolOrigins map[string]core.BuildLabel
+	// symbolStack tracks which symbols are actively in use during evaluation.
+	// Symbols are pushed onto the stack during lookups and truncated after each statement.
+	symbolStack []trackedSymbol
+	// fileStack track which files are required during the evaluation of the current statement.
+	// These are pushed during native calls such as glob() and truncated after each top level statement.
+	fileStack []string
+	// subincludesStack track subinclude calls dynamically made while evaluating a statement,
+	// this can happen for example when a custom target (function definition) subincludes a target as
+	// part of the function body. These are pushed during calls to subincludes() and truncated after
+	// each statement.
+	subincludesStack core.BuildLabels
+}
+
+type trackedSymbol struct {
+	name   string
+	origin core.BuildLabel
+}
+
+// cursor implements [scopeMetadata.cursor].
+func (m *trackingScopeMetadata) cursor() *Statement {
+	return m.stmtCursor
+}
+
+// origin implements [scopeMetadata.origin].
+func (m *trackingScopeMetadata) origin(scope *scope, name string) *core.BuildLabel {
+	if label, ok := m.symbolOrigins[name]; ok {
+		// Object subincluded into current scope.
+		return &label
+	}
+	// The origin for a local (or subincluded) object is set to nil
+	return nil
+}
+
+// registerBuildStatement implements [scopeMetadata.registerBuildStatement].
+func (m *trackingScopeMetadata) registerBuildStatement(pkg *core.Package, stmt *Statement) {
+	if pkg == nil || stmt == nil {
+		return
+	}
+
+	var requiredSubincludes core.BuildLabels
+	seen := make(map[core.BuildLabel]struct{})
+	for _, l := range m.subincludesStack {
+		if _, ok := seen[l]; !ok {
+			requiredSubincludes = append(requiredSubincludes, l)
+			seen[l] = struct{}{}
+		}
+	}
+	for _, v := range m.symbolStack {
+		l := v.origin
+		if _, ok := seen[l]; !ok {
+			requiredSubincludes = append(requiredSubincludes, l)
+			seen[l] = struct{}{}
+		}
+	}
+
+	pkg.Metadata.RegisterStatement(NewBuildStatement(stmt), requiredSubincludes, m.fileStack)
+}
+
+type metadataStackCheckpoint struct {
+	symbolCheckpoint, fileCheckpoint, subincludesCheckpoint int
+}
+
+// checkpoint implements [scopeMetadata.checkpoint].
+func (m *trackingScopeMetadata) checkpoint() metadataStackCheckpoint {
+	return metadataStackCheckpoint{
+		symbolCheckpoint:      len(m.symbolStack),
+		fileCheckpoint:        len(m.fileStack),
+		subincludesCheckpoint: len(m.subincludesStack),
+	}
+}
+
+// restore implements [scopeMetadata.restore].
+func (m *trackingScopeMetadata) restore(cp metadataStackCheckpoint) {
+	if cp.symbolCheckpoint >= 0 && cp.symbolCheckpoint <= len(m.symbolStack) {
+		m.symbolStack = m.symbolStack[:cp.symbolCheckpoint]
+	}
+	if cp.fileCheckpoint >= 0 && cp.fileCheckpoint <= len(m.fileStack) {
+		m.fileStack = m.fileStack[:cp.fileCheckpoint]
+	}
+	if cp.subincludesCheckpoint >= 0 && cp.subincludesCheckpoint <= len(m.subincludesStack) {
+		m.subincludesStack = m.subincludesStack[:cp.subincludesCheckpoint]
+	}
+}
+
+// setCursor implements [scopeMetadata.setCursor].
+func (m *trackingScopeMetadata) setCursor(stmt *Statement) {
+	m.stmtCursor = stmt
+}
+
+// setSymbolOrigin implements [scopeMetadata.setSymbolOrigin].
+func (m *trackingScopeMetadata) setSymbolOrigin(name string, origin core.BuildLabel) {
+	if m.symbolOrigins == nil {
+		// Lazy initialization to avoid unnecessary allocation of a map in smaller scopes (no subinclude).
+		m.symbolOrigins = map[string]core.BuildLabel{}
+	}
+
+	m.symbolOrigins[name] = origin
+}
+
+// pushSymbol implements [scopeMetadata.pushSymbol].
+func (m *trackingScopeMetadata) pushSymbol(name string, origin *core.BuildLabel) {
+	if origin == nil {
+		return
+	}
+	m.symbolStack = append(m.symbolStack, trackedSymbol{name: name, origin: *origin})
+}
+
+// pushFiles implements [scopeMetadata.pushFiles].
+func (m *trackingScopeMetadata) pushFiles(rootPath string, filenames []string) {
+	for _, filename := range filenames {
+		m.fileStack = append(m.fileStack, path.Join(rootPath, filename))
+	}
+}
+
+// pushSubincludes implements [scopeMetadata.pushSubincludes].
+func (m *trackingScopeMetadata) pushSubincludes(labels core.BuildLabels) {
+	m.subincludesStack = append(m.subincludesStack, labels...)
+}
+
+// noopScopeMetadata implements the scopeMetadata interface with no-op methods. This is used to
+// avoid the overhead of storing metadata for operations that don't depend on it.
+type noopScopeMetadata struct{}
+
+// cursor implements [scopeMetadata.cursor].
+func (nm *noopScopeMetadata) cursor() *Statement { return nil }
+
+// origin implements [scopeMetadata.origin].
+func (nm *noopScopeMetadata) origin(scope *scope, name string) *core.BuildLabel { return nil }
+
+// registerBuildStatement implements [scopeMetadata.registerBuildStatement].
+func (nm *noopScopeMetadata) registerBuildStatement(pkg *core.Package, stmt *Statement) {}
+
+// checkpoint implements [scopeMetadata.checkpoint].
+func (nm *noopScopeMetadata) checkpoint() metadataStackCheckpoint {
+	return metadataStackCheckpoint{}
+}
+
+// restore implements [scopeMetadata.restore].
+func (nm *noopScopeMetadata) restore(cp metadataStackCheckpoint) {}
+
+// setCursor implements [scopeMetadata.setCursor].
+func (nm *noopScopeMetadata) setCursor(stmt *Statement) {}
+
+// setSymbolOrigin implements [scopeMetadata.setSymbolOrigin].
+func (nm *noopScopeMetadata) setSymbolOrigin(name string, origin core.BuildLabel) {}
+
+// pushSymbol implements [scopeMetadata.pushSymbol].
+func (nm *noopScopeMetadata) pushSymbol(name string, origin *core.BuildLabel) {}
+
+// pushFiles implements [scopeMetadata.pushFiles].
+func (nm *noopScopeMetadata) pushFiles(rootPath string, filenames []string) {}
+
+// pushSubincludes implements [scopeMetadata.pushSubincludes].
+func (nm *noopScopeMetadata) pushSubincludes(labels core.BuildLabels) {}

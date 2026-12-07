@@ -6,16 +6,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestRegisterSubinclude(t *testing.T) {
-	pkg := NewPackage("src/core")
-	label1 := ParseBuildLabel("//build_defs:js", "")
-	label2 := ParseBuildLabel("//build_defs:go", "")
-	pkg.RegisterSubinclude(label1)
-	pkg.RegisterSubinclude(label2)
-	pkg.RegisterSubinclude(label1)
-	assert.Equal(t, []BuildLabel{label1, label2}, pkg.Subincludes)
-}
-
 func TestRegisterOutput(t *testing.T) {
 	state := NewDefaultBuildState()
 	target1 := NewBuildTarget(ParseBuildLabel("//src/core:target1", ""))
@@ -118,43 +108,43 @@ func TestVerifyOutputs(t *testing.T) {
 
 func TestSuggestNoTargetFromSamePackage(t *testing.T) {
 	pkg := makePackage("src/core", "wobble", "wibble")
-	s := suggestTargets(pkg, bl("//src/core:target2"), bl("//src/core:wibble"))
+	s := pkg.SuggestTargets(bl("//src/core:target2"), bl("//src/core:wibble"))
 	assert.Equal(t, s, "", "No suggestion because they're not similar at all.")
 }
 
 func TestSuggestSingleTargetFromSamePackage(t *testing.T) {
 	pkg := makePackage("src/core", "target1", "wibble")
-	s := suggestTargets(pkg, bl("//src/core:target2"), bl("//src/core:wibble"))
+	s := pkg.SuggestTargets(bl("//src/core:target2"), bl("//src/core:wibble"))
 	assert.Equal(t, s, "\nMaybe you meant :target1 ?")
 }
 
 func TestSuggestTwoTargetsFromSamePackage(t *testing.T) {
 	pkg := makePackage("src/core", "target1", "target21", "wibble")
-	s := suggestTargets(pkg, bl("//src/core:target"), bl("//src/core:blibble"))
+	s := pkg.SuggestTargets(bl("//src/core:target"), bl("//src/core:blibble"))
 	assert.Equal(t, s, "\nMaybe you meant :target1 or :target21 ?")
 }
 
 func TestSuggestSeveralTargetsFromSamePackage(t *testing.T) {
 	pkg := makePackage("src/core", "target1", "target21", "target_21", "wibble")
-	s := suggestTargets(pkg, bl("//src/core:target"), bl("//src/core:blibble"))
+	s := pkg.SuggestTargets(bl("//src/core:target"), bl("//src/core:blibble"))
 	assert.Equal(t, s, "\nMaybe you meant :target1 , :target21 or :target_21 ?")
 }
 
 func TestSuggestSingleTargetFromAnotherPackage(t *testing.T) {
 	pkg := makePackage("src/core", "target1", "wibble")
-	s := suggestTargets(pkg, bl("//src/core:target2"), bl("//src/parse:wibble"))
+	s := pkg.SuggestTargets(bl("//src/core:target2"), bl("//src/parse:wibble"))
 	assert.Equal(t, s, "\nMaybe you meant //src/core:target1 ?")
 }
 
 func TestSuggestTwoTargetsFromAnotherPackage(t *testing.T) {
 	pkg := makePackage("src/core", "target1", "target21", "wibble")
-	s := suggestTargets(pkg, bl("//src/core:target"), bl("//src/parse:blibble"))
+	s := pkg.SuggestTargets(bl("//src/core:target"), bl("//src/parse:blibble"))
 	assert.Equal(t, s, "\nMaybe you meant //src/core:target1 or //src/core:target21 ?")
 }
 
 func TestSuggestSeveralTargetsFromAnotherPackage(t *testing.T) {
 	pkg := makePackage("src/core", "target1", "target21", "target_21", "wibble")
-	s := suggestTargets(pkg, bl("//src/core:target"), bl("//src/parse:blibble"))
+	s := pkg.SuggestTargets(bl("//src/core:target"), bl("//src/parse:blibble"))
 	assert.Equal(t, s, "\nMaybe you meant //src/core:target1 , //src/core:target21 or //src/core:target_21 ?")
 }
 

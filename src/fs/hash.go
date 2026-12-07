@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,6 +172,15 @@ func (hasher *PathHasher) SetHash(path string, hash []byte) {
 	hasher.storeHash(path, hash)
 }
 
+// Invalidate forgets any memoised hash for the given path. It's used when something other than a build
+// (for example a download) has replaced the path and we don't know its new hash.
+func (hasher *PathHasher) Invalidate(path string) {
+	path = hasher.ensureRelative(path)
+	hasher.mutex.Lock()
+	delete(hasher.memo, path)
+	hasher.mutex.Unlock()
+}
+
 func (hasher *PathHasher) hash(path string, store, read, timestamp bool) ([]byte, error) {
 	// Try to read xattrs first so we don't have to hash the whole thing.
 	if read && strings.HasPrefix(path, "plz-out/") && hasher.useXattrs {
@@ -200,8 +210,8 @@ func (hasher *PathHasher) hash(path string, store, read, timestamp bool) ([]byte
 		}
 		return h.Sum(nil), nil
 	} else if err == nil && info.IsDir() {
-		err = WalkMode(path, func(p string, mode Mode) error {
-			if mode.IsSymlink() {
+		err = WalkMode(path, func(p string, entry fs.DirEntry) error {
+			if entry.Type()&fs.ModeSymlink == fs.ModeSymlink {
 				// Is a symlink, must verify that it's not absolute.
 				deref, err := os.Readlink(p)
 				if err != nil {
@@ -216,7 +226,7 @@ func (hasher *PathHasher) hash(path string, store, read, timestamp bool) ([]byte
 				// Just write something to the hash indicating that we found something here,
 				// otherwise rules might be marked as unchanged if they added additional symlinks.
 				h.Write(boolTrueHashValue)
-			} else if !mode.IsDir() {
+			} else if !entry.IsDir() {
 				return hasher.fileHash(h, p)
 			}
 			return nil

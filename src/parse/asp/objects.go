@@ -23,6 +23,8 @@ type pyObject interface {
 	TypeTag() int32
 	// Returns true if this object evaluates to something truthy.
 	IsTruthy() bool
+	// Returns true if this object is equal to the given one (i.e. implements the == operator).
+	Equals(other pyObject) bool
 }
 
 // A freezable represents an object that can be frozen into a readonly state.
@@ -94,6 +96,11 @@ func (b pyBool) IsTruthy() bool {
 	return b == True
 }
 
+func (b pyBool) Equals(other pyObject) bool {
+	o, ok := other.(pyBool)
+	return ok && b == o
+}
+
 func (b pyBool) String() string {
 	if b == True {
 		return "True"
@@ -125,6 +132,11 @@ func (n pyNone) IsTruthy() bool {
 	return false
 }
 
+func (n pyNone) Equals(other pyObject) bool {
+	_, ok := other.(pyNone)
+	return ok
+}
+
 func (n pyNone) String() string {
 	return "None"
 }
@@ -153,6 +165,11 @@ func (s pySentinel) TypeTag() int32 {
 
 func (s pySentinel) IsTruthy() bool {
 	return false
+}
+
+func (s pySentinel) Equals(other pyObject) bool {
+	o, ok := other.(pySentinel)
+	return ok && s == o
 }
 
 func (s pySentinel) String() string {
@@ -208,6 +225,11 @@ func (i pyInt) TypeTag() int32 {
 
 func (i pyInt) IsTruthy() bool {
 	return i != 0
+}
+
+func (i pyInt) Equals(other pyObject) bool {
+	o, ok := other.(pyInt)
+	return ok && i == o
 }
 
 func (i pyInt) Operator(operator Operator, operand pyObject) pyObject {
@@ -266,6 +288,11 @@ func (s pyString) TypeTag() int32 {
 
 func (s pyString) IsTruthy() bool {
 	return s != ""
+}
+
+func (s pyString) Equals(other pyObject) bool {
+	o, ok := other.(pyString)
+	return ok && s == o
 }
 
 func (s pyString) Property(scope *scope, name string) pyObject {
@@ -347,6 +374,29 @@ func (l pyList) TypeTag() int32 {
 
 func (l pyList) IsTruthy() bool {
 	return len(l) > 0
+}
+
+// Equals compares this list to another, element by element. Frozen lists compare equal to unfrozen
+// ones with the same contents.
+func (l pyList) Equals(other pyObject) bool {
+	var o pyList
+	switch other := other.(type) {
+	case pyList:
+		o = other
+	case pyFrozenList:
+		o = other.pyList
+	default:
+		return false
+	}
+	if len(l) != len(o) {
+		return false
+	}
+	for i, v := range l {
+		if !v.Equals(o[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (l pyList) Operator(operator Operator, operand pyObject) pyObject {
@@ -483,6 +533,29 @@ func (d pyDict) IsTruthy() bool {
 	return len(d) > 0
 }
 
+// Equals compares this dict to another. Frozen dicts compare equal to unfrozen ones with the
+// same contents.
+func (d pyDict) Equals(other pyObject) bool {
+	var o pyDict
+	switch other := other.(type) {
+	case pyDict:
+		o = other
+	case pyFrozenDict:
+		o = other.pyDict
+	default:
+		return false
+	}
+	if len(d) != len(o) {
+		return false
+	}
+	for k, v := range d {
+		if v2, present := o[k]; !present || !v.Equals(v2) {
+			return false
+		}
+	}
+	return true
+}
+
 func (d pyDict) Property(scope *scope, name string) pyObject {
 	// We allow looking up dict members by . as well as by indexing in order to facilitate the config map.
 	if obj, present := d[name]; present {
@@ -510,7 +583,7 @@ func (d pyDict) Operator(operator Operator, operand pyObject) pyObject {
 		}
 		panic("unknown dict key: " + s.String())
 	case Union:
-		d2, ok := operand.(pyDict)
+		d2, ok := asDict(operand)
 		if !ok {
 			panic("Operator to | must be another dict, not " + operand.Type())
 		}
@@ -687,6 +760,11 @@ func (f *pyFunc) IsTruthy() bool {
 	return true
 }
 
+func (f *pyFunc) Equals(other pyObject) bool {
+	o, ok := other.(*pyFunc)
+	return ok && f == o
+}
+
 func (f *pyFunc) String() string {
 	return fmt.Sprintf("<function %s>", f.name)
 }
@@ -694,15 +772,18 @@ func (f *pyFunc) String() string {
 func (f *pyFunc) Call(s *scope, c *Call) pyObject {
 	if f.nativeCode != nil {
 		if f.kwargs {
-			return f.callNative(s.NewScope("<builtin code>", 0), c)
+			return f.callNative(s.NewScope("<builtin code>"), c)
 		}
 		return f.callNative(s, c)
 	}
-	s2 := f.scope.newScope(s.pkg, s.mode, f.scope.filename, len(f.args)+1)
-	s2.config = s.config
-	s2.Set("CONFIG", s.config) // This needs to be copied across too :(
-	s2.Callback = s.Callback
-	s2.parsingFor = s.parsingFor
+	// N.B. The scope hangs off the one the function was defined in, so it sees that file's globals, but
+	//      anything about what we are currently doing comes from the calling scope - including its context.
+	cs := f.scope.newScope(s.ctx, s.pkg, f.scope.filename, len(f.args)+1)
+	cs.config = s.config
+	cs.Set("CONFIG", s.config) // This needs to be copied across too :(
+	cs.Callback = s.Callback
+	cs.parsingFor = s.parsingFor
+
 	// Handle implicit 'self' parameter for bound functions.
 	args := c.Arguments
 	if f.self != nil {
@@ -720,23 +801,23 @@ func (f *pyFunc) Call(s *scope, c *Call) pyObject {
 			if present {
 				name = f.args[idx]
 			}
-			s2.Set(name, f.validateType(s, idx, &a.Value))
+			cs.Set(name, f.validateType(s, idx, &a.Value))
 		} else {
 			if i >= len(f.args) {
 				s.Error("Too many arguments to %s", f.name)
 			} else if f.kwargsonly {
 				s.Error("Function %s can only be called with keyword arguments", f.name)
 			}
-			s2.Set(f.args[i], f.validateType(s, i, &a.Value))
+			cs.Set(f.args[i], f.validateType(s, i, &a.Value))
 		}
 	}
 	// Now make sure any arguments with defaults are set, and check any others have been passed.
 	for i, a := range f.args {
-		if s2.LocalLookup(a) == nil {
-			s2.Set(a, f.defaultArg(s, i, a))
+		if cs.LocalLookup(a) == nil {
+			cs.Set(a, f.defaultArg(s, i, a))
 		}
 	}
-	ret := s2.interpretStatements(f.code)
+	ret := cs.interpretStatements(f.code)
 	if ret == nil {
 		return None // Implicit 'return None' in any function that didn't do that itself.
 	}
@@ -832,7 +913,8 @@ func (f *pyFunc) Member(obj pyObject) pyObject {
 	}
 }
 
-// validateType validates that this argument matches the given type
+// validateType validates that this argument matches the given type. It interprets the expression and
+// returns its value.
 func (f *pyFunc) validateType(s *scope, i int, expr *Expression) pyObject {
 	val := s.interpretExpression(expr)
 	if i >= len(f.types) && (f.varargs || f.kwargs) {
@@ -910,6 +992,21 @@ func (c *pyConfig) TypeTag() int32 {
 
 func (c *pyConfig) IsTruthy() bool {
 	return true // sure, why not
+}
+
+// Equals compares this config to another. Frozen configs compare equal to unfrozen ones with the
+// same contents.
+func (c *pyConfig) Equals(other pyObject) bool {
+	var o *pyConfig
+	switch other := other.(type) {
+	case *pyConfig:
+		o = other
+	case *pyFrozenConfig:
+		o = &other.pyConfig
+	default:
+		return false
+	}
+	return c == o || (c.base.dict.Equals(o.base.dict) && c.overlay.Equals(o.overlay))
 }
 
 func (c *pyConfig) Property(scope *scope, name string) pyObject {
@@ -1051,6 +1148,11 @@ func (r *pyRange) TypeTag() int32 {
 
 func (r *pyRange) IsTruthy() bool {
 	return true
+}
+
+func (r *pyRange) Equals(other pyObject) bool {
+	o, ok := other.(*pyRange)
+	return ok && *r == *o
 }
 
 func (r *pyRange) Operator(operator Operator, operand pyObject) pyObject {

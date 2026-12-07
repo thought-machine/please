@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sync/errgroup"
@@ -26,6 +27,8 @@ func TestMap(t *testing.T) {
 	assert.Equal(t, []int{5, 7}, vals)
 }
 
+// TestWait covers the awaiting primitive directly; it's only reachable through ErrMap now,
+// but it's the bit with the interesting concurrency so it's worth pinning down here.
 func TestWait(t *testing.T) {
 	m := New[int, int](DefaultShardCount, hashInts)
 	v, ch, first := m.GetOrWait(5)
@@ -41,32 +44,21 @@ func TestWait(t *testing.T) {
 	assert.False(t, first)
 }
 
+func TestGetDoesntInsert(t *testing.T) {
+	m := New[int, int](DefaultShardCount, hashInts)
+	assert.Equal(t, 0, m.Get(5))
+	// A failed lookup must not leave an entry behind; anything that later tries to set this key
+	// would find something already waiting on it and never get to do the work.
+	assert.False(t, m.Contains(5))
+}
+
 func TestReAdd(t *testing.T) {
 	m := New[int, int](DefaultShardCount, hashInts)
 	assert.True(t, m.Add(5, 7))
-	assert.False(t, m.Add(5, 7))
-	v, ch, first := m.GetOrWait(5)
-	assert.Nil(t, ch)
-	assert.Equal(t, 7, v)
-	assert.False(t, first)
+	assert.False(t, m.Add(5, 8))
+	assert.Equal(t, 7, m.Get(5))
 	m.Set(5, 8)
-	v, ch, first = m.GetOrWait(5)
-	assert.Nil(t, ch)
-	assert.Equal(t, 8, v)
-	assert.False(t, first)
-}
-
-func TestAddOrGet(t *testing.T) {
-	m := New[int, int](DefaultShardCount, hashInts)
-	x, inserted := m.AddOrGet(5, func() int { return 7 })
-	assert.True(t, inserted)
-	assert.Equal(t, 7, x)
-	x, inserted = m.AddOrGet(5, func() int { return 8 })
-	assert.False(t, inserted)
-	assert.Equal(t, 7, x)
-	x, inserted = m.AddOrGet(8, func() int { return 9 })
-	assert.True(t, inserted)
-	assert.Equal(t, 9, x)
+	assert.Equal(t, 8, m.Get(5))
 }
 
 func TestShardCount(t *testing.T) {
@@ -74,6 +66,42 @@ func TestShardCount(t *testing.T) {
 	assert.Panics(t, func() {
 		New[int, int](3, hashInts)
 	})
+}
+
+func TestUpdate(t *testing.T) {
+	m := New[int, int](DefaultShardCount, hashInts)
+	m.Add(1, 2)
+	v := m.Update(1, func(x int) int {
+		return x + 1
+	})
+	assert.Equal(t, 3, v)
+	assert.Equal(t, 3, m.Get(1))
+}
+
+// TestItemsAccessDuringIteration checks that reading the map while iterating it doesn't deadlock against a concurrent writer.
+func TestItemsAccessDuringIteration(t *testing.T) {
+	m := New[int, int](1, hashInts) // Single shard so everything collides
+	m.Add(1, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for k := range m.Items() {
+			updated := make(chan struct{})
+			go func() {
+				m.Update(2, func(int) int { return 2 })
+				close(updated)
+			}()
+			time.Sleep(50 * time.Millisecond) // Give the writer time to queue up on the shard's lock
+			m.Get(k)
+			<-updated
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlocked accessing map during iteration")
+	}
+	assert.Equal(t, 2, m.Get(2))
 }
 
 func BenchmarkMapInserts(b *testing.B) {
@@ -91,10 +119,7 @@ func TestResize(t *testing.T) {
 				m.Set(i, i)
 			}
 			for i := 0; i < n; i++ {
-				v, ch, first := m.GetOrWait(i)
-				assert.Equal(t, i, v, "Key %d appears to be not set or set incorrectly", i)
-				assert.Nil(t, ch)
-				assert.False(t, first)
+				assert.Equal(t, i, m.Get(i), "Key %d appears to be not set or set incorrectly", i)
 			}
 		})
 	}

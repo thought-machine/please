@@ -1,3 +1,177 @@
+Version 17.37.0
+---------------
+    * Parsing prioritises existing work over starting new work (#3686)
+	* Reduce memory usage related to tests (#3687)
+    * Sandbox now takes a `SANDBOX_CONNECT_PORTS` option using Landlock (#3682)
+
+Version 17.36.1
+---------------
+    * Revert "Remove parse limiter (#3678)" (#3683)
+
+Version 17.36.0
+---------------
+    * Stop calling UpdateActionResult for remote_file (#3667)
+    * Honour remote action cache updatability (#3668)
+    * Read changed file names from git with -z (#3672)
+    * Add a new config setting to generate auth tokens from a command (#3673)
+    * Add a little fudge factor to token expiry time (#3674)
+    * Add support for attaching metadata headers to remote execution RPCs (#3679)
+    * Fix output of flaky tests in the CLI (#3675)
+    * Remove parse limiter (#3678)
+
+Version 17.35.2
+---------------
+    * Fix equality comparisons on frozen dicts / lists (#3657)
+    * `plz query graph` is faster and uses less memory (#3660)
+    * Cache plugin configs to save memory at runtime (#3656)
+    * Implement text_file locally (#3663)
+
+Version 17.35.1
+---------------
+    * Fix labels on plugin_repo build def (#3651)
+    * Fix for remote execution filegroups with duplicate directories which are now correctly merged (#3655)
+
+Version 17.35.0
+---------------
+    * New `AdditionalCACerts` config option to work with intercepting `HTTPProxy` (#3639)
+    * The directory cache now only counts files that aren't linked into plz-out towards its size,
+      and evicts by last use rather than access time (#3641)
+    * The dir cache evicts entries unused for longer than `DirCacheMaxAge` (default one week),
+      `DirCacheHighWaterMark` now defaults to 10% of the disk, and `DirCacheMinFreeSpace`
+      evicts entries when the disk is nearly full (#3642)
+    * Connections opened to remote execution servers have a more sensible policy (#3645)
+    * Add labels to plugin_repo build defs (#3650)
+    * Remote execution filegroup builds are handled locally (#3647)
+
+Version 17.34.0
+---------------
+    * Build parallelism changes (#3569)
+    * Check status field of fetch blob response (#3607)
+    * Subinclude cycle detection (#3615)
+    * Fix for `plz export --notrim` in some cases (#3621)
+    * `plz init plugin go` now writes a filegroup for `go.mod` and sets `modfile` (#3587)
+    * Return the subrepo config error from every Initialise call (#3637)
+
+Version 17.33.0
+---------------
+    * Fix macOS tmpdir cleanup race caused by system daemons creating `~/Library` (#3515)
+    * Fix `IsTool` for debug tools (#3593)
+    * Check `target.Debug` is not nil before we access it during `plz debug` (#3596)
+    * Improve `plz export` to support trimming reliably in complex repos (#3530)
+
+Version 17.32.0
+---------------
+    * `plz_sandbox`: Add UID/GID range mapping, file mounts, configurable
+      local IP, optional /proc remount, reliability fixes and tests (#3566)
+    * Consider .rs files for coverage by default (#3578)
+    * Add file locking to dir cache (#3573)
+    * Don't crash reading the config of a subrepo with no remote tree (#3577)
+    * Fix lost-wakeup race on packageWaits in WaitForPackage (#3576)
+    * Fix segfault on --shell on non-test targets (#3559)
+    * Print test output directly (#3560)
+    * Fix logging output in please_shim (#3554)
+
+Version 17.31.2
+---------------
+    * Support test argument placeholder in remote commands and --shell (#3552)
+
+Version 17.31.1
+---------------
+    * Always move test outs even if there are test args or failures (#3550)
+
+Version 17.31.0
+---------------
+    * Allow `__TEST_ARGS__` placeholder in test commands (#3547)
+    * Upgrade all the Go toolchain, packages and Please plugin (#3546)
+    * Make the test args placeholder configurable
+(#3549)
+
+Version 17.30.1
+---------------
+    * `hash`: Stop building to local cache unless using update mode (#3543)
+
+Version 17.30.0
+---------------
+    * Support go-to-definition for plugin-defined rules (#3491)
+    * Fix typos, and slight performance tweaks (#3522, #3524)
+    * Add `git_tags()` built-in function to list the tags that point at the repo's `HEAD` (#3523)
+    * Make `git_*` built-in function failures more informative (#3525)
+    * Fix go coverage when parsing blocks out of order (#3519)
+    * Update to golang 1.26 (#3498)
+
+Version 17.29.1
+---------------
+    * Fix padding direction in `str.ljust` and `str.rjust` (#3504)
+
+Version 17.29.0
+---------------
+    * Improve performance of `query whatinputs` sub-command (#3495)
+    * Add `ljust` and `rjust` methods to `str` built-in type (#3502)
+
+Version 17.28.0
+---------------
+    * `export`: create the output directory if it doesn't already exist (#3345)
+    * `pleasew`: find repo root by traversing up from `PWD` (#3474)
+    * Add `str.matches` method, allowing for regular expression matching on strings (#3486)
+    * `query`: add `runtimedeps` sub-command (#3488)
+
+Version 17.27.0
+---------------
+    * Traverse `data` and `debug_data` for run-time dependencies (#3469)
+
+Version 17.26.0
+---------------
+    * Optionally traverse `srcs` and `deps` for run-time dependencies (#3466)
+
+Version 17.25.1
+---------------
+    * Bump arcat to v1.3.1, fixing a bug relating to symbol table stripping on Darwin and FreeBSD (#3462)
+
+Version 17.25.0
+---------------
+    * Add `maxdepth` parameter to `get_labels` built-in, allowing for recursive dependency searches to be depth-limited (#3460)
+
+Version 17.24.2
+---------------
+    * Improve platform detection logic in `plz init`'s `pleasew` script (#3458)
+
+Version 17.24.1
+---------------
+    * Download run-time dependencies when running a target remotely (#3453)
+
+Version 17.24.0
+---------------
+    * Define `PLZ_ENV` environment variable in build environments (#3444)
+    * Strip symbols from please_sandbox release binaries (#3450)
+    * Implement run-time dependencies for binary targets via the `runtime_deps` parameter (#3451)
+
+Version 17.23.0
+---------------
+    * Bump arcat to v1.3.0, adding the `--include` option to the `zip` command (#3441)
+
+Version 17.22.0
+---------------
+    * Add `--audit_log_dir` option for logging of Please invocations, build commands and remote file fetching (#3425)
+
+Version 17.21.0
+---------------
+    * Expose build target source list via the filesystem instead of the environment with build_rule's src_list_files parameter (#3393)
+
+Version 17.20.0
+---------------
+    * Bump arcat to v1.2.1, fixing a number of bugs relating to handling of ar archives (#3420)
+
+Version 17.19.1
+---------------
+    * Log to debug logger when registering an architecture subrepo (#3410)
+    * Register architecture subrepos before parsing parent package (#3411)
+
+Version 17.19.0
+---------------
+    * Fix parsing of break statements inside for loops (#3405)
+    * Add number of tasks left in plain display update (#3399)
+    * Actually print go mod init advice during repo initialisation (#3387)
+
 Version 17.18.0
 ---------------
     * Make sure debug tools/data get queued to be built (#3373)

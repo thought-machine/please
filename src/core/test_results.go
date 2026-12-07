@@ -54,12 +54,12 @@ func (testSuite *TestSuite) Tests() int {
 	return len(testSuite.TestCases)
 }
 
-// FlakyPasses returns the number of TestCases which succeeded after some number of executions.
+// FlakyPasses returns the number of TestCases which succeeded after previously failing or erroring.
 func (testSuite TestSuite) FlakyPasses() int {
 	flakyPasses := 0
 
 	for _, result := range testSuite.TestCases {
-		if result.Success() != nil && len(result.Executions) > 1 {
+		if result.IsFlakyPass() {
 			flakyPasses++
 		}
 	}
@@ -121,6 +121,21 @@ func (testSuite *TestSuite) Skips() int {
 	return skips
 }
 
+// DiscardSuccessOutput drops the stdout & stderr of any executions that did not fail or error.
+// This output can be very large in aggregate and is only needed in a few cases (e.g. when the user
+// wants to see the output of passing tests), so callers should discard it when it won't be used to
+// avoid retaining it for the lifetime of the build.
+func (testSuite *TestSuite) DiscardSuccessOutput() {
+	for i := range testSuite.TestCases {
+		for j := range testSuite.TestCases[i].Executions {
+			if execution := &testSuite.TestCases[i].Executions[j]; execution.Failure == nil && execution.Error == nil {
+				execution.Stdout = ""
+				execution.Stderr = ""
+			}
+		}
+	}
+}
+
 // Add puts test cases together if they have the same name and classname, allowing callers to treat
 // multiple test cases as if they were merely multiple executions of the same test.
 func (testSuite *TestSuite) Add(cases ...TestCase) {
@@ -164,6 +179,11 @@ func (testCase *TestCase) Success() *TestExecution {
 	return nil
 }
 
+// IsFlakyPass returns true if this test case eventually passed but had failed or errored on an earlier run.
+func (testCase *TestCase) IsFlakyPass() bool {
+	return testCase.Success() != nil && (len(testCase.Failures()) > 0 || len(testCase.Errors()) > 0)
+}
+
 // Skip returns the either the skipped execution of a test case, or nil if it was never skipped.
 func (testCase *TestCase) Skip() *TestExecution {
 	for _, execution := range testCase.Executions {
@@ -196,15 +216,15 @@ func (testCase *TestCase) Errors() []TestExecution {
 	return errors
 }
 
-// Duration calculates how long the test case took to run to success or failure (or nil if skipped or abnormal exit).
-func (testCase *TestCase) Duration() *time.Duration {
+// Duration calculates how long the test case took to run to success or failure (or zero if skipped or abnormal exit).
+func (testCase *TestCase) Duration() time.Duration {
 	if testCase.Success() != nil {
 		return testCase.Success().Duration
 	} else if failures := testCase.Failures(); len(failures) > 0 {
 		return failures[0].Duration
 	}
 	// Unable to determine duration of this test case.
-	return nil
+	return 0
 }
 
 // TestCases is named so we can add a method to it.
@@ -228,7 +248,7 @@ type TestExecution struct {
 	Skip     *TestResultSkip    // The reason for skipping the test, if it was skipped
 	Stdout   string             // Standard output during test
 	Stderr   string             // Standard error during test
-	Duration *time.Duration     // How long the test took (if it did not fail abnormally)
+	Duration time.Duration      // How long the test took (if it did not fail abnormally)
 }
 
 // TestResultFailure stores the information related to the failure - stack trace, exception type etc.

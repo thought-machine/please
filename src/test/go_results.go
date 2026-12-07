@@ -37,7 +37,7 @@ func parseGoTestResults(data []byte) (core.TestSuite, error) {
 	}
 	for _, test := range pkg.Tests {
 		execution := core.TestExecution{
-			Duration: &test.Duration,
+			Duration: test.Duration,
 		}
 		output := strings.TrimSpace(strings.Join(test.Output, "\n"))
 		switch test.Result {

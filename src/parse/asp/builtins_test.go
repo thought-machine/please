@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/thought-machine/please/src/core"
 )
@@ -21,28 +20,38 @@ func TestPackageName(t *testing.T) {
 
 func TestGetLabels(t *testing.T) {
 	state := core.NewBuildState(core.DefaultConfiguration())
-	foo := core.NewBuildTarget(core.NewBuildLabel("pkg", "foo"))
-	foo.AddLabel("cc:ld:-ldl")
-	foo.SetState(core.Built)
 
-	bar := core.NewBuildTarget(core.NewBuildLabel("pkg", "bar"))
-	bar.AddDependency(foo.Label)
-	bar.AddLabel("cc:ld:-pthread")
-	bar.SetState(core.Built)
+	bottom := core.NewBuildTarget(core.NewBuildLabel("pkg", "bottom"))
+	bottom.AddLabel("target:bottom")
+	bottom.SetState(core.Built)
 
-	state.Graph.AddTarget(foo)
-	state.Graph.AddTarget(bar)
+	middle := core.NewBuildTarget(core.NewBuildLabel("pkg", "middle"))
+	middle.AddDependency(bottom.Label)
+	middle.AddLabel("target:middle")
+	middle.SetState(core.Built)
 
-	err := bar.ResolveDependencies(state.Graph)
-	require.NoError(t, err)
+	top := core.NewBuildTarget(core.NewBuildLabel("pkg", "top"))
+	top.AddDependency(middle.Label)
+	top.AddLabel("target:top")
+	top.SetState(core.Built)
+
+	state.Graph.AddTarget(bottom)
+	state.Graph.AddTarget(middle)
+	state.Graph.AddTarget(top)
 
 	s := &scope{state: state, pkg: core.NewPackage("pkg")}
-	ls := getLabels(s, []pyObject{pyString(":bar"), pyString("cc:ld:"), False, True}).(pyList)
-	assert.Len(t, ls, 2)
+	ls := getLabels(s, []pyObject{pyString(":top"), pyString("target:"), False, True, pyInt(-1)}).(pyList) // transitive=True
+	assert.Equal(t, pyList{pyString("bottom"), pyString("middle"), pyString("top")}, ls)
+	ls = getLabels(s, []pyObject{pyString(":top"), pyString("target:"), False, None, pyInt(-1)}).(pyList) // maxdepth=-1 (equivalent to above)
+	assert.Equal(t, pyList{pyString("bottom"), pyString("middle"), pyString("top")}, ls)
 
-	ls = getLabels(s, []pyObject{pyString(":bar"), pyString("cc:ld:"), False, False}).(pyList)
-	assert.Len(t, ls, 1)
-	assert.Equal(t, pyString("-pthread"), ls[0])
+	ls = getLabels(s, []pyObject{pyString(":top"), pyString("target:"), False, False, pyInt(-1)}).(pyList) // transitive=False
+	assert.Equal(t, pyList{pyString("top")}, ls)
+	ls = getLabels(s, []pyObject{pyString(":top"), pyString("target:"), False, None, pyInt(0)}).(pyList) // maxdepth=0 (equivalent to above)
+	assert.Equal(t, pyList{pyString("top")}, ls)
+
+	ls = getLabels(s, []pyObject{pyString(":top"), pyString("target:"), False, None, pyInt(1)}).(pyList) // maxdepth=1
+	assert.Equal(t, pyList{pyString("middle"), pyString("top")}, ls)
 }
 
 func TestTag(t *testing.T) {
@@ -111,4 +120,35 @@ func TestObjLen(t *testing.T) {
 	d := pyDict{"1": pyInt(1)}
 	assert.EqualValues(t, 1, objLen(d))
 	assert.EqualValues(t, 1, objLen(d.Freeze()))
+}
+
+func TestSubincludeArgs(t *testing.T) {
+	// Test basic parsing of mixed strings and lists of strings.
+	args := []pyObject{
+		pyString("//src/core:all"),
+		pyList{
+			pyString("//src/parse:all"), pyString("//src/build:all"),
+			pyInt(123), // An integer inside a list should cause an error
+		},
+	}
+
+	type result struct {
+		val string
+		err error
+	}
+	var results []result
+	for val, err := range subincludeArgs(args) {
+		results = append(results, result{val: val, err: err})
+	}
+
+	assert.Len(t, results, 4)
+	assert.Equal(t, "//src/core:all", results[0].val)
+	assert.Nil(t, results[0].err)
+	assert.Equal(t, "//src/parse:all", results[1].val)
+	assert.Nil(t, results[1].err)
+	assert.Equal(t, "//src/build:all", results[2].val)
+	assert.Nil(t, results[2].err)
+	// Test for an error when yielding the integer.
+	assert.Equal(t, "", results[3].val)
+	assert.Error(t, results[3].err)
 }

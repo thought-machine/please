@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/alessio/shellescape"
+	cpb "github.com/bazelbuild/remote-apis-sdks/go/api/command"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
@@ -90,7 +90,8 @@ func (c *Client) buildCommand(target *core.BuildTarget, inputRoot *pb.Directory,
 	}
 	// We can't predict what variables like this should be so we sneakily bung something on
 	// the front of the command. It'd be nicer if there were a better way though...
-	var commandPrefix = "export TMP_DIR=\"`pwd`\" && export HOME=$TMP_DIR && "
+	var commandPrefixBuilder strings.Builder
+	commandPrefixBuilder.WriteString("export TMP_DIR=\"`pwd`\" && export HOME=$TMP_DIR && ")
 
 	// Similarly, we need to export these so that things like $TMP_DIR get expanded correctly.
 	if len(target.Env) > 0 {
@@ -100,13 +101,13 @@ func (c *Client) buildCommand(target *core.BuildTarget, inputRoot *pb.Directory,
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			commandPrefix += fmt.Sprintf("export %s=%s && ", k, shellescape.Quote(target.Env[k]))
+			_, _ = fmt.Fprintf(&commandPrefixBuilder, "export %s=%s && ", k, shellescape.Quote(target.Env[k]))
 		}
 	}
 
-	outs := target.AllOutputs()
-	if len(target.Outputs()) == 1 { // $OUT is relative when running remotely; make it absolute
-		commandPrefix += `export OUT="$TMP_DIR/$OUT" && `
+	outs := target.AllOutputs(c.state.Graph)
+	if len(target.Outputs(c.state.Graph)) == 1 { // $OUT is relative when running remotely; make it absolute
+		commandPrefixBuilder.WriteString(`export OUT="$TMP_DIR/$OUT" && `)
 	}
 	if target.IsRemoteFile {
 		// Synthesize something for the Command proto. We never execute this, but it does get hashed for caching
@@ -127,7 +128,7 @@ func (c *Client) buildCommand(target *core.BuildTarget, inputRoot *pb.Directory,
 	cmd, err := core.ReplaceSequences(state, target, cmd)
 	return &pb.Command{
 		Platform:             c.targetPlatformProperties(target),
-		Arguments:            process.BashCommand(c.shellPath, commandPrefix+cmd, state.Config.Build.ExitOnError),
+		Arguments:            process.BashCommand(c.shellPath, commandPrefixBuilder.String()+cmd, state.Config.Build.ExitOnError),
 		EnvironmentVariables: c.buildEnv(target, c.stampedBuildEnvironment(state, target, inputRoot, stamp, isTest || isRun), target.Sandbox),
 		OutputPaths:          outs,
 	}, err
@@ -135,9 +136,6 @@ func (c *Client) buildCommand(target *core.BuildTarget, inputRoot *pb.Directory,
 
 // stampedBuildEnvironment returns a build environment, optionally with a stamp if stamp is true.
 func (c *Client) stampedBuildEnvironment(state *core.BuildState, target *core.BuildTarget, inputRoot *pb.Directory, stamp, isRuntime bool) core.BuildEnv {
-	if target.IsFilegroup {
-		return core.GeneralBuildEnvironment(state) // filegroups don't need a full build environment
-	}
 	// We generate the stamp ourselves from the input root.
 	// TODO(peterebden): it should include the target properties too...
 	hash := c.sum(append(mustMarshal(inputRoot), build.RuleHash(state, target, isRuntime, false)...))
@@ -154,19 +152,12 @@ func (c *Client) buildTestCommand(state *core.BuildState, target *core.BuildTarg
 		paths = append(paths, core.TestResultsFile)
 	}
 	commandPrefix := "export TMP_DIR=\"`pwd`\" TEST_DIR=\"`pwd`\" && "
-	if outs := target.Outputs(); len(outs) > 0 {
+	if outs := target.Outputs(state.Graph); len(outs) > 0 {
 		commandPrefix += `export TEST="$TEST_DIR/` + outs[0] + `" && `
 	}
-	cmd, err := core.ReplaceTestSequences(state, target, target.GetTestCommand(state))
+	cmd, err := core.TestCommand(state, target)
 	return &pb.Command{
-		Platform: &pb.Platform{
-			Properties: []*pb.Platform_Property{
-				{
-					Name:  "OSFamily",
-					Value: translateOS(target.Subrepo),
-				},
-			},
-		},
+		Platform:             c.targetPlatformProperties(target),
 		Arguments:            process.BashCommand(c.shellPath, commandPrefix+cmd, state.Config.Build.ExitOnError),
 		EnvironmentVariables: c.buildEnv(nil, core.TestEnvironment(state, target, ".", run), target.Test.Sandbox),
 		OutputPaths:          paths,
@@ -175,12 +166,12 @@ func (c *Client) buildTestCommand(state *core.BuildState, target *core.BuildTarg
 
 // buildRunCommand builds the command to run a target remotely.
 func (c *Client) buildRunCommand(state *core.BuildState, target *core.BuildTarget) (*pb.Command, error) {
-	outs := target.Outputs()
+	outs := target.Outputs(state.Graph)
 	if len(outs) == 0 {
 		return nil, fmt.Errorf("Target %s has no outputs, it can't be run with `plz run`", target)
 	}
 	return &pb.Command{
-		Platform:             c.platform,
+		Platform:             c.targetPlatformProperties(target),
 		Arguments:            outs,
 		EnvironmentVariables: c.buildEnv(target, core.GeneralBuildEnvironment(state), false),
 	}, nil
@@ -195,7 +186,7 @@ func (c *Client) uploadInputs(ch chan<- *uploadinfo.Entry, target *core.BuildTar
 	if err != nil {
 		return nil, err
 	}
-	return b.Build(ch), nil
+	return b.Build(ch)
 }
 
 // uploadInputDir uploads the inputs to the build rule. It returns an un-finalised directory builder representing the
@@ -204,23 +195,12 @@ func (c *Client) uploadInputDir(ch chan<- *uploadinfo.Entry, target *core.BuildT
 	b := newDirBuilder(c)
 	for input := range c.state.IterInputs(target, isTest) {
 		if l, ok := input.Label(); ok {
-			o := c.targetOutputs(l)
-			if o == nil {
-				if dep := c.state.Graph.TargetOrDie(l); dep.Local {
-					// We have built this locally, need to upload its outputs
-					if err := c.uploadLocalTarget(dep); err != nil {
-						return nil, err
-					}
-					o = c.targetOutputs(l)
-				} else {
-					// Classic "we shouldn't get here" stuff
-					return nil, fmt.Errorf("Outputs not known for %s (should be built by now)", l)
-				}
+			o, err := c.dependencyOutputs(l)
+			if err != nil {
+				return nil, err
 			}
 			pkgName := c.state.Graph.TargetOrDie(l).PackageDir()
-			if target.IsFilegroup {
-				pkgName = target.PackageDir()
-			} else if isTest && l == target.Label {
+			if isTest && l == target.Label {
 				// At test time the target itself is put at the root rather than in the normal dir.
 				// This is just How Things Are, so mimic it here.
 				pkgName = "."
@@ -241,11 +221,6 @@ func (c *Client) uploadInputDir(ch chan<- *uploadinfo.Entry, target *core.BuildT
 					Name:   filepath.Base(d.Name),
 					Digest: d.Digest,
 				})
-				if target.IsFilegroup {
-					if err := c.addChildDirs(b, filepath.Join(pkgName, d.Name), d.Digest); err != nil {
-						return b, err
-					}
-				}
 			}
 			for _, s := range o.Symlinks {
 				d := b.Dir(filepath.Join(pkgName, filepath.Dir(s.Name)))
@@ -256,36 +231,12 @@ func (c *Client) uploadInputDir(ch chan<- *uploadinfo.Entry, target *core.BuildT
 			}
 			continue
 		}
-		if i, ok := input.(core.SubrepoFileLabel); ok && target.Subrepo.IsRemoteSubrepo() {
-			for _, p := range i.Paths(c.state.Graph) {
-				subrepoPath, err := filepath.Rel(target.Subrepo.PackageRoot, p)
-				if err != nil {
-					return nil, fmt.Errorf("%v: source file not in subrepo package root (%v): %v", target.Label, p, err)
-				}
-				fileNode, dirNode, symlinkNode, err := remotefs.FindNode(target.Subrepo.FS(), subrepoPath)
-				if err != nil {
-					return nil, fmt.Errorf("%v: failed to find file in subrepo output: %v", target.Label, err)
-				}
-
-				dir := b.Dir(filepath.Dir(p))
-				if fileNode != nil {
-					dir.Files = append(dir.Files, fileNode)
-				}
-				if dirNode != nil {
-					dir.Directories = append(dir.Directories, dirNode)
-				}
-				if symlinkNode != nil {
-					dir.Symlinks = append(dir.Symlinks, symlinkNode)
-				}
-			}
-			continue
-		}
-		if err := c.uploadInput(b, ch, input); err != nil {
+		if err := c.addSourceInput(b, ch, target, input); err != nil {
 			return nil, err
 		}
 	}
 	if !isTest && target.Stamp {
-		stamp := core.StampFile(c.state.Config, target)
+		stamp := core.StampFile(c.state, target)
 		entry := uploadinfo.EntryFromBlob(stamp)
 		if ch != nil {
 			ch <- entry
@@ -296,23 +247,62 @@ func (c *Client) uploadInputDir(ch chan<- *uploadinfo.Entry, target *core.BuildT
 			Digest: entry.Digest.ToProto(),
 		})
 	}
+	if target.SrcListFiles {
+		for slf := range target.SourceListFiles(c.state.Graph) {
+			entry := uploadinfo.EntryFromBlob(slf.Content)
+			if ch != nil {
+				ch <- entry
+			}
+			d := b.Dir(slf.Dirname)
+			d.Files = append(d.Files, &pb.FileNode{
+				Name:   slf.Filename,
+				Digest: entry.Digest.ToProto(),
+			})
+		}
+	}
 	return b, nil
 }
 
-// addChildDirs adds a set of child directories to a builder.
-func (c *Client) addChildDirs(b *dirBuilder, name string, dg *pb.Digest) error {
-	dir, err := c.readDirectory(dg)
-	if err != nil {
-		return err
+// dependencyOutputs returns the outputs of a dependency, which must have already been built.
+// If it was built locally, its outputs are uploaded first.
+func (c *Client) dependencyOutputs(label core.BuildLabel) (*pb.Directory, error) {
+	if o := c.targetOutputs(label); o != nil {
+		return o, nil
+	} else if dep := c.state.Graph.TargetOrDie(label); !dep.Local {
+		// Classic "we shouldn't get here" stuff
+		return nil, fmt.Errorf("Outputs not known for %s (should be built by now)", label)
+	} else if err := c.uploadLocalTarget(dep); err != nil {
+		return nil, err
 	}
-	d := b.Dir(name)
-	d.Directories = append(d.Directories, dir.Directories...)
-	d.Files = append(d.Files, dir.Files...)
-	d.Symlinks = append(d.Symlinks, dir.Symlinks...)
-	d.NodeProperties = dir.NodeProperties
-	for _, subdir := range dir.Directories {
-		if err := c.addChildDirs(b, filepath.Join(name, subdir.Name), subdir.Digest); err != nil {
-			return err
+	return c.targetOutputs(label), nil
+}
+
+// addSourceInput adds a single source input (i.e. not the output of another target) to a builder, uploading
+// it if needed.
+func (c *Client) addSourceInput(b *dirBuilder, ch chan<- *uploadinfo.Entry, target *core.BuildTarget, input core.BuildInput) error {
+	i, ok := input.(core.SubrepoFileLabel)
+	if !ok || !target.Subrepo.IsRemoteSubrepo() {
+		return c.uploadInput(b, ch, input)
+	}
+	for _, p := range i.Paths(c.state.Graph) {
+		subrepoPath, err := filepath.Rel(target.Subrepo.PackageRoot, p)
+		if err != nil {
+			return fmt.Errorf("%v: source file not in subrepo package root (%v): %v", target.Label, p, err)
+		}
+		fileNode, dirNode, symlinkNode, err := remotefs.FindNode(target.Subrepo.FS(), subrepoPath)
+		if err != nil {
+			return fmt.Errorf("%v: failed to find file in subrepo output: %v", target.Label, err)
+		}
+
+		dir := b.Dir(filepath.Dir(p))
+		if fileNode != nil {
+			dir.Files = append(dir.Files, fileNode)
+		}
+		if dirNode != nil {
+			dir.Directories = append(dir.Directories, dirNode)
+		}
+		if symlinkNode != nil {
+			dir.Symlinks = append(dir.Symlinks, symlinkNode)
 		}
 	}
 	return nil
@@ -422,15 +412,7 @@ func outputsForActionResult(ar *pb.ActionResult) map[string]bool {
 	for _, o := range ar.OutputDirectories {
 		ret[o.Path] = true
 	}
-	for _, o := range ar.OutputSymlinks {
-		ret[o.Path] = true
-	}
-
-	// TODO(jpoole): remove these two after REAPI 2.1
-	for _, o := range ar.OutputFileSymlinks { //nolint:staticcheck
-		ret[o.Path] = true
-	}
-	for _, o := range ar.OutputDirectorySymlinks { //nolint:staticcheck
+	for _, o := range outputSymlinks(ar) {
 		ret[o.Path] = true
 	}
 	return ret
@@ -464,7 +446,7 @@ func (c *Client) verifyActionResult(target *core.BuildTarget, command *pb.Comman
 		}
 
 		if len(target.EntryPoints) > 0 {
-			flatOuts, err := c.client.FlattenActionOutputs(context.Background(), ar)
+			flatOuts, err := c.client.FlattenActionOutputs(context.Background(), sdkActionResult(ar))
 			if err != nil {
 				return fmt.Errorf("error checking for entry point in outputs: %w", err)
 			}
@@ -501,15 +483,15 @@ func (c *Client) verifyActionResult(target *core.BuildTarget, command *pb.Comman
 	}
 	start := time.Now()
 	// Do more in-depth validation that blobs exist remotely.
-	outputs, err := c.client.FlattenActionOutputs(context.Background(), ar)
+	outputs, err := c.client.FlattenActionOutputs(context.Background(), sdkActionResult(ar))
 	if err != nil {
 		return fmt.Errorf("Failed to verify action result: %s", err)
 	}
 	// At this point it's verified all the directories, but not the files themselves.
 	digests := make([]digest.Digest, 0, len(outputs))
 	for _, output := range outputs {
-		// FlattenTree doesn't populate the digest in for empty dirs... we don't need to check them anyway
-		if !output.IsEmptyDirectory {
+		// FlattenTree doesn't populate the digest in for empty dirs or symlinks... we don't need to check them anyway
+		if !output.IsEmptyDirectory && output.SymlinkTarget == "" {
 			digests = append(digests, output.Digest)
 		}
 	}
@@ -524,7 +506,7 @@ func (c *Client) verifyActionResult(target *core.BuildTarget, command *pb.Comman
 
 // uploadLocalTarget uploads the outputs of a target that was built locally.
 func (c *Client) uploadLocalTarget(target *core.BuildTarget) error {
-	m, ar, err := c.client.ComputeOutputsToUpload(target.OutDir(), ".", target.Outputs(), filemetadata.NewNoopCache(), command.PreserveSymlink)
+	m, ar, err := c.client.ComputeOutputsToUpload(target.OutDir(), ".", target.Outputs(c.state.Graph), filemetadata.NewNoopCache(), command.PreserveSymlink, map[string]*cpb.NodeProperties{})
 	if err != nil {
 		return err
 	}
@@ -540,23 +522,6 @@ func (c *Client) uploadLocalTarget(target *core.BuildTarget) error {
 		return err
 	}
 	return c.setOutputs(target, outs)
-}
-
-// translateOS converts the OS name of a subrepo into a Bazel-style OS name.
-func translateOS(subrepo *core.Subrepo) string {
-	if subrepo == nil {
-		return reallyTranslateOS(runtime.GOOS)
-	}
-	return reallyTranslateOS(subrepo.Arch.OS)
-}
-
-func reallyTranslateOS(os string) string {
-	switch os {
-	case "darwin":
-		return "macos"
-	default:
-		return os
-	}
 }
 
 // buildEnv translates the set of environment variables for this target to a proto.

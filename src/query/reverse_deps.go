@@ -3,7 +3,7 @@ package query
 import (
 	"container/list"
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/thought-machine/please/src/core"
 )
@@ -18,7 +18,7 @@ func ReverseDeps(state *core.BuildState, labels []core.BuildLabel, level int, hi
 			ls = append(ls, target.Label)
 		}
 	}
-	sort.Sort(ls)
+	slices.SortFunc(ls, core.BuildLabel.Compare)
 
 	for _, l := range ls {
 		fmt.Println(l.String())
@@ -86,8 +86,8 @@ func newRevdeps(graph *core.BuildGraph, hidden, followSubincludes, includeSubrep
 	// dependencies efficiently later
 	subincludes := make(map[core.BuildLabel][]*core.Package)
 	if followSubincludes {
-		for _, pkg := range graph.PackageMap() {
-			for _, inc := range pkg.Subincludes {
+		for pkg := range graph.AllPackages() {
+			for inc := range graph.AllSubincludes(pkg.Label()) {
 				subincludes[inc] = append(subincludes[inc], pkg)
 			}
 		}
@@ -111,7 +111,7 @@ func buildRevdeps(graph *core.BuildGraph, includeSubrepos bool) map[core.BuildLa
 	targets := graph.AllTargets()
 	revdeps := make(map[core.BuildLabel][]*core.BuildTarget, len(targets))
 	for _, t := range targets {
-		for _, d := range t.DeclaredDependencies() {
+		for d := range t.DeclaredDependencies() {
 			if t2 := graph.Target(d); t2 == nil {
 				revdeps[d] = append(revdeps[d], t2)
 			} else {
@@ -123,7 +123,7 @@ func buildRevdeps(graph *core.BuildGraph, includeSubrepos bool) map[core.BuildLa
 		// Targets in a subrepo don't express an explicit dependency on their subrepo's target.
 		// However this is often useful for query commands where you expect to see this kind of
 		// relationship. Hence, if requested, we add the extra 'dependency' here.
-		if includeSubrepos && t.Subrepo != nil && t.Subrepo.Target != nil {
+		if includeSubrepos && t.Subrepo.IsExternal() {
 			revdeps[t.Subrepo.Target.Label] = append(revdeps[t.Subrepo.Target.Label], t)
 		}
 	}

@@ -103,7 +103,9 @@ func startWatching(watcher *fsnotify.Watcher, state *core.BuildState, labels []c
 				addSource(watcher, state, datum, dirs, files)
 			}
 		}
-		for _, dep := range target.Dependencies() {
+		// Anything unresolved just doesn't get watched; it's not worth failing the whole watch for.
+		deps, _ := target.Dependencies(state.Graph)
+		for _, dep := range deps {
 			startWatch(dep)
 		}
 		pkg := state.Graph.PackageOrDie(target.Label)
@@ -111,7 +113,7 @@ func startWatching(watcher *fsnotify.Watcher, state *core.BuildState, labels []c
 			log.Notice("Adding watch on %s", pkg.Filename)
 			files.Store(pkg.Filename, struct{}{})
 		}
-		for _, subinclude := range pkg.Subincludes {
+		for subinclude := range state.Graph.AllSubincludes(pkg.Label()) {
 			startWatch(state.Graph.TargetOrDie(subinclude))
 		}
 	}

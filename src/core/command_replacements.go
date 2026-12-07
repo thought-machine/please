@@ -59,7 +59,7 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"github.com/peterebden/go-deferred-regex"
+	deferredregex "github.com/peterebden/go-deferred-regex"
 
 	"github.com/thought-machine/please/src/fs"
 )
@@ -90,6 +90,28 @@ func ReplaceTestSequences(state *BuildState, target *BuildTarget, command string
 		return cmd, err
 	}
 	return replaceSequencesInternal(state, target, command, true)
+}
+
+// TestCommand returns the command to run for a test target, with all sequences and test arguments processed.
+func TestCommand(state *BuildState, target *BuildTarget) (string, error) {
+	cmd, err := ReplaceTestSequences(state, target, target.GetTestCommand(state))
+	if err != nil {
+		return cmd, err
+	}
+	if target.Test != nil && target.Test.ArgsPlaceholder != "" {
+		placeholder := target.Test.ArgsPlaceholder
+		if !strings.Contains(cmd, placeholder) {
+			return "", fmt.Errorf("command %q does not contain expected arguments placeholder %q", cmd, target.Test.ArgsPlaceholder)
+		}
+		args := ""
+		if len(state.TestArgs) > 0 {
+			args = strings.Join(state.TestArgs, " ")
+		}
+		cmd = strings.ReplaceAll(cmd, placeholder, args)
+	} else if len(state.TestArgs) > 0 {
+		cmd += " " + strings.Join(state.TestArgs, " ")
+	}
+	return cmd, nil
 }
 
 // TestWorkerCommand returns the worker & its arguments (if any) for a test, and the command to run for the test itself.
@@ -230,22 +252,24 @@ func replaceSequenceLabel(state *BuildState, target *BuildTarget, label BuildLab
 	}
 	// TODO(jpoole): This doesn't handle tools when cross compiling. ///freebsd_amd64//tools:tool
 	// will not match the tool //tools:tool
-	deps := target.DependenciesFor(label)
-	if len(deps) == 0 {
+	label, ok := target.ResolveDependencySubrepo(label)
+	if !ok {
 		panic(fmt.Sprintf("Rule %s can't use %s; doesn't depend on target %s", target.Label, in, label))
 	}
+	deps := state.Graph.TargetOrDie(label).ProvideFor(target)
 	// TODO(pebers): this does not correctly handle the case where there are multiple deps here
 	//               (but is better than the previous case where it never worked at all)
-	return checkAndReplaceSequence(state, target, deps[0], ep, in, runnable, multiple, dir, outPrefix, hash, test, allOutputs, target.IsTool(label))
+	dep := state.Graph.TargetOrDie(deps[0])
+	return checkAndReplaceSequence(state, target, dep, ep, in, runnable, multiple, dir, outPrefix, hash, test, allOutputs, target.IsTool(label))
 }
 
 func checkAndReplaceSequence(state *BuildState, target, dep *BuildTarget, ep, in string, runnable, multiple, dir, outPrefix, hash, test, allOutputs, tool bool) string {
-	if allOutputs && !multiple && len(dep.Outputs()) > 1 && ep == "" {
+	if allOutputs && !multiple && len(dep.Outputs(state.Graph)) > 1 && ep == "" {
 		// Label must have only one output.
 		panic(fmt.Sprintf("Rule %s can't use %s; %s has multiple outputs.", target.Label, in, dep.Label))
 	} else if runnable && !dep.IsBinary {
 		panic(fmt.Sprintf("Rule %s can't $(exe %s), it's not executable", target.Label, dep.Label))
-	} else if runnable && len(dep.Outputs()) == 0 {
+	} else if runnable && len(dep.Outputs(state.Graph)) == 0 {
 		panic(fmt.Sprintf("Rule %s is tagged as binary but produces no output.", dep.Label))
 	} else if test && tool {
 		panic(fmt.Sprintf("Rule %s uses %s in its test command, but tools are not accessible at test time", target, dep))
@@ -257,33 +281,32 @@ func checkAndReplaceSequence(state *BuildState, target, dep *BuildTarget, ep, in
 		}
 		return base64.RawURLEncoding.EncodeToString(h)
 	}
-	output := ""
+	var outputBuilder strings.Builder
 	if ep == "" {
-		for _, out := range dep.Outputs() {
+		for _, out := range dep.Outputs(state.Graph) {
 			if allOutputs || out == in {
 				if tool && !state.WillRunRemotely(target) {
 					abs, err := filepath.Abs(handleDir(dep.OutDir(), out, dir))
 					if err != nil {
 						log.Fatalf("Couldn't calculate relative path: %s", err)
 					}
-					output += quote(abs) + " "
+					outputBuilder.WriteString(quote(abs))
 				} else {
-					output += quote(fileDestination(target, dep, out, dir, outPrefix, test)) + " "
+					outputBuilder.WriteString(quote(fileDestination(target, dep, out, dir, outPrefix, test)))
 				}
+				outputBuilder.WriteString(" ")
 				if dir {
 					break
 				}
 			}
 		}
-	} else {
-		out, ok := dep.EntryPoints[ep]
-		if !ok {
-			log.Fatalf("%v has no entry point %s", dep, ep)
-		}
-		output = quote(fileDestination(target, dep, out, dir, outPrefix, test))
+		return strings.TrimRight(outputBuilder.String(), " ")
 	}
-
-	return strings.TrimRight(output, " ")
+	out, ok := dep.EntryPoints[ep]
+	if !ok {
+		log.Fatalf("%v has no entry point %s", dep, ep)
+	}
+	return quote(fileDestination(target, dep, out, dir, outPrefix, test))
 }
 
 func fileDestination(target, dep *BuildTarget, out string, dir, outPrefix, test bool) string {
