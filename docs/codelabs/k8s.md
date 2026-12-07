@@ -48,22 +48,26 @@ go mod init github.com/example/module
 plz init plugin go
 ```
 
-### Set up the Go plugin
+### The Go plugin
 
-Add a go toolchain to `third_party/go/BUILD`
-```go
+`plz init plugin go` has set up the Go plugin for us. It added a Go toolchain and standard library to
+`third_party/go/BUILD`:
+```python
 go_toolchain(
     name = "toolchain",
-    version = "1.20",
+    version = "1.27.4",
 )
+
+go_stdlib(name = "std")
 ```
 
-And configure the plugin:
+And configured the plugin to use them in `.plzconfig`:
 ```
 [Plugin "go"]
 Target = //plugins:go
-ImportPath = github.com/example/module
 GoTool = //third_party/go:toolchain|go
+STDLib = //third_party/go:std
+ModFile = //:gomod
 ```
 
 For more information on this, check out the Go codelab. 
@@ -104,19 +108,26 @@ go_binary(
 )
 ```
 
-And test it works:
+And test it works by starting the service in one terminal:
 
 ```bash
-plz run //hello_service:hello_service && curl localhost:8000
-pkill hello_service
+plz run //hello_service:hello_service
+```
+
+Once it has built and is running, query it from a second terminal:
+
+```bash
+curl localhost:8000
+curl localhost:8000/hello
 ```
 
 The output should look like this:
-```bash
-[1] 28694
-Hello, world!
-[1]+  Terminated              plz run //hello_service
 ```
+This is my website!
+Hello, HTTP!
+```
+
+Then stop the service with `Ctrl+C` in the first terminal.
 
 ## Building a Docker image
 Duration: 5
@@ -360,7 +371,7 @@ remote_file (
 
 And then we can start the cluster like so:
 ```bash
-plz run //third_party/binary:minikube -- start
+plz run //third_party/binary:minikube -- start --container-runtime=docker
 ```
 
 ### Deploying our service 
@@ -377,17 +388,24 @@ Then we can run our deployment scripts:
 plz run //hello_service/k8s:image_load && plz run //hello_service/k8s:k8s_push
 ```
 
-And check they're working as we expected:
+And check they're working as we expected by forwarding the service's port in one terminal:
 
+```bash
+kubectl port-forward service/hello-svc 8000:8000
 ```
-$ kubectl port-forward service/hello-svc 8000:8000 && curl localhost:8000
 
-[1] 25986
-Hello world!
+Then query it from a second terminal:
 
-$ pkill kubectl 
-[1]+  Terminated              kubectl kubectl port-forward service/hello-svc 8000:8000
+```bash
+curl localhost:8000
 ```
+
+The output should look like this:
+```
+This is my website!
+```
+
+Then stop the port forward with `Ctrl+C` in the first terminal.
 
 ## Please deploy
 Duration: 5

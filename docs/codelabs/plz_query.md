@@ -62,23 +62,17 @@ dependencies on each other. Among many things, this graph can be interrogated
 to determine the dependencies of a target:
 
 ```bash
-$ plz query deps //src/greetings:greetings_test 
-//src/greetings:greetings_test
-  //src/greetings:greetings
-    ///go//tools:please_go
-      //plugins:go
-        //_please:arcat
-    //third_party/go:toolchain
-  //third_party/go:testify
-    ///third_party/go/github.com_stretchr_testify//:installs
-      ///third_party/go/github.com_stretchr_testify//assert:assert
-        ///third_party/go/github.com_davecgh_go-spew//spew:spew
-          //third_party/go:github.com_davecgh_go-spew
-        ///third_party/go/github.com_pmezard_go-difflib//difflib:difflib
-          //third_party/go:github.com_pmezard_go-difflib
-        ///third_party/go/gopkg.in_yaml.v3//:yaml.v3
-          //third_party/go:gopkg.in_yaml.v3
-      ///third_party/go/github.com_stretchr_testify//require:require
+$ plz query deps //src/greetings:greetings_test
+//third_party/go:testify
+  ///third_party/go/github.com_stretchr_testify//:installs
+    ///third_party/go/github.com_stretchr_testify//assert:assert
+      //third_party/go:toolchain
+      ///go//tools:please_go
+      ///third_party/go/github.com_davecgh_go-spew//spew:spew
+      ///third_party/go/github.com_pmezard_go-difflib//difflib:difflib
+      ///third_party/go/gopkg.in_yaml.v3//:yaml.v3
+    ///third_party/go/github.com_stretchr_testify//require:require
+//src/greetings:greetings
 ```
 
 This can be especially useful when trying to improve build performance.
@@ -123,6 +117,13 @@ go_library(
         "forward_assertions.go",
         "http_assertions.go",
     ],
+    _module = "github.com/stretchr/testify@v1.8.2",
+    _subrepo = "third_party/go/github.com_stretchr_testify",
+    cover = False,
+    labels = [
+        "go_module_path:github.com/stretchr/testify",
+        "go_module:github.com/stretchr/testify@v1.8.2",
+    ],
     visibility = ["PUBLIC"],
     deps = [
         "///third_party/go/github.com_davecgh_go-spew//spew",
@@ -140,16 +141,14 @@ name. E.g.
 
 ```bash
 $ plz query deps //src/greetings:greetings --hidden
-//src/greetings:greetings
-  //src/greetings:_greetings#import_config
-  //src/greetings:_greetings#pkg_info
-    ///go//tools:please_go
-      //plugins:go
-        //_please:arcat
-        //plugins:_go#download
-  //src/greetings:_greetings#srcs
-  //third_party/go:toolchain
-    //third_party/go:_toolchain#download
+//src/greetings:_greetings#hdrs
+//src/greetings:_greetings#import_config
+//src/greetings:_greetings#modinfo
+//src/greetings:_greetings#pkg_info
+  ///go//tools:please_go
+//src/greetings:_greetings#srcs
+//third_party/go:toolchain
+  //third_party/go:_toolchain#download
 ```
 
 As always, we can inspect these with `plz query print`, e.g.
@@ -160,6 +159,8 @@ $ plz query print //src/greetings:_greetings#srcs
 filegroup(
     name = '_greetings#srcs',
     srcs = ['greetings.go'],
+    exported_deps = ['//src/greetings:_greetings#modinfo'],
+    runtime_deps_from_srcs = True,
     labels = [
         'link:plz-out/go/src/${PKG}',
         'go_src',

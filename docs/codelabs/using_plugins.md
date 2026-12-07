@@ -89,11 +89,14 @@ The output should look like this:
 ├── plugins
 │   └── BUILD
 ├── .plzconfig
-└── plz-out
-    └── log
-        └── build.log
+├── plz-out
+│   └── log
+│       └── build.log
+└── third_party
+    └── go
+        └── BUILD
 
-4 directories, 4 files
+6 directories, 5 files
 ```
 
 ### `.plzconfig`
@@ -104,6 +107,8 @@ preloadsubincludes = ///go//build_defs:go
 
 [Plugin "go"]
 Target = //plugins:go
+GoTool = //third_party/go:toolchain|go
+STDLib = //third_party/go:std
 ```
 
 In the plzconfig, we can see that two things have been added for us. The first
@@ -126,7 +131,7 @@ help [language]`.
 ```python
 plugin_repo(
   name = "go",
-  revision = "v1.29.0",
+  revision = "v1.34.0",
   plugin = "go-rules",
   owner = "please-build",
 )
