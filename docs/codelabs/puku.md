@@ -229,7 +229,7 @@ Sometimes you need to prevent a module from being updated due to breaking change
 Use the `exclude` directive to prevent a specific version from being used:
 
 ```bash
-go mod edit -exclude github.com/example/module@v2.0.0
+go mod edit -exclude github.com/example/module/v2@v2.0.0
 plz puku sync -w
 ```
 
@@ -238,7 +238,7 @@ This prevents version `v2.0.0` from being selected. Go will use the next highest
 To remove an exclusion:
 
 ```bash
-go mod edit -dropexclude github.com/example/module@v2.0.0
+go mod edit -dropexclude github.com/example/module/v2@v2.0.0
 plz puku sync -w
 ```
 

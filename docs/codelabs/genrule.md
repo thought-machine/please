@@ -112,21 +112,25 @@ $ plz build --shell :word_count
 Temp directories prepared, total time 50ms:
   //:word_count: plz-out/tmp/word_count._build
     Command: wc $SRC > $OUT
-
-bash-4.4$ pwd
-<snip>/plz-out/tmp/word_count._build
-
-bash-4.4$ wc $SRC > $OUT
-
-bash-4.4$ cat $OUT
- 1  9 45 file.txt
 ```
 
 As we can see, Please has prepared a temporary directory for us under `plz-out/tmp`, and put us in a true-to-life bash
-environment. You may run `printenv`, to see the environment variables that Please has made available to us:
+environment where we can run the command ourselves:
 
 ```
-bash-4.4$ printenv
+$ pwd
+<snip>/plz-out/tmp/word_count._build
+
+$ wc $SRC > $OUT
+
+$ cat $OUT
+ 1  9 45 file.txt
+```
+
+From the same shell, run `printenv` to see the environment variables that Please has made available to us:
+
+```
+$ printenv
 OS=linux
 ARCH=amd64
 LANG=en_GB.UTF-8

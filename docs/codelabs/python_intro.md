@@ -270,7 +270,7 @@ package(default_visibility = ["PUBLIC"])
 
 pip_library(
     name = "numpy",
-    version = "1.23.4",
+    version = "1.26.4",
     zip_safe = False, # This is because NumPy has shared object files which can't be linked to them when zipped up
 )
 ```
