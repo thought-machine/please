@@ -11,7 +11,8 @@ subrepo(
 
 subinclude("///plugin//:plugin")
 
-# Parse the subrepo twice; by calling it as the host arch via tool, and by calling it as the target arch via deps.
+# By having the same target in both tool and dep, please is instructed to build the test_file target once under the host architecture under subrepo,
+# and once as the requested --arch architecture under subrepo@test_arch.
 build_rule(
     name = "test_file",
     outs = ["test_file"],
