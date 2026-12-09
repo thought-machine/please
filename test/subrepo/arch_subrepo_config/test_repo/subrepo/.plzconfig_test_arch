@@ -1,4 +1,3 @@
-
 [Plugin "plugin"]
 Target = //:plugin
-teststring = "subrepoArchString"
+teststring = "subrepo_arch_string"

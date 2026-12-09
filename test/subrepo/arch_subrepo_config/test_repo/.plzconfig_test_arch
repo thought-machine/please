@@ -1,4 +1,3 @@
-
 [Plugin "plugin"]
 Target = //:plugin
-teststring =  "RootArchString"
+teststring = "root_arch_string"
