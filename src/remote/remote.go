@@ -365,6 +365,9 @@ func (c *Client) initFetch() error {
 // chooseDigest selects a digest function that we will use.w
 func (c *Client) chooseDigest(fns []pb.DigestFunction_Value) error {
 	systemFn := c.digestEnum()
+	if systemFn == pb.DigestFunction_UNKNOWN {
+		return fmt.Errorf("the configured hash function %s is not supported by remote execution. You need to choose one of: sha256, sha1, blake3", c.state.Config.Build.HashFunction)
+	}
 	for _, fn := range fns {
 		if fn == systemFn {
 			return nil
@@ -380,8 +383,10 @@ func (c *Client) digestEnum() pb.DigestFunction_Value {
 		return pb.DigestFunction_SHA256
 	case "sha1":
 		return pb.DigestFunction_SHA1
+	case "blake3":
+		return pb.DigestFunction_BLAKE3
 	default:
-		return pb.DigestFunction_UNKNOWN // Shouldn't get here
+		return pb.DigestFunction_UNKNOWN
 	}
 }
 
