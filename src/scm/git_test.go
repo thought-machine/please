@@ -43,6 +43,7 @@ func TestChangedFileNames(t *testing.T) {
 
 	run("init", "-q")
 	run("config", "core.quotePath", "true")
+	run("config", "diff.renames", "true")
 	write("plain.txt", "1")
 	write("caf\u00e9.txt", "1")
 	run("add", ".")
@@ -60,5 +61,13 @@ func TestChangedFileNames(t *testing.T) {
 	run("commit", "-q", "-m", "second")
 	expected := []string{"caf\u00e9.txt", "plain.txt", "\u65b0.txt"}
 	assert.ElementsMatch(t, expected, g.ChangedFiles("HEAD~1", true, ""))
+	assert.ElementsMatch(t, expected, g.ChangesIn("HEAD", ""))
+
+	// A moved file is reported under its old and its new name.
+	run("mv", "plain.txt", "moved.txt")
+	expected = []string{"moved.txt", "plain.txt"}
+	assert.ElementsMatch(t, expected, g.ChangedFiles("", false, ""))
+	run("commit", "-q", "-m", "third")
+	assert.ElementsMatch(t, expected, g.ChangedFiles("HEAD~1", false, ""))
 	assert.ElementsMatch(t, expected, g.ChangesIn("HEAD", ""))
 }
