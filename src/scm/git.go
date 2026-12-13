@@ -80,7 +80,8 @@ func (g *git) ChangedFiles(fromCommit string, includeUntracked bool, relativeTo 
 	if relativeTo == "" {
 		relativeTo = g.repoRoot
 	}
-	files, err := listFiles("diff", "--name-only", "-z", "HEAD", "--", relativeTo)
+	// --no-renames makes git list a moved file under its old name too, as diff-tree does in ChangesIn.
+	files, err := listFiles("diff", "--name-only", "--no-renames", "-z", "HEAD", "--", relativeTo)
 	if err != nil {
 		log.Fatalf("unable to find changes: %s", err)
 	}
@@ -88,7 +89,7 @@ func (g *git) ChangedFiles(fromCommit string, includeUntracked bool, relativeTo 
 	if fromCommit != "" {
 		// Grab the diff from the merge-base to HEAD using ... syntax.  This ensures we have just
 		// the changes that have occurred on the current branch.
-		committedChanges, err := listFiles("diff", "--name-only", "-z", fromCommit+"...HEAD", "--", relativeTo)
+		committedChanges, err := listFiles("diff", "--name-only", "--no-renames", "-z", fromCommit+"...HEAD", "--", relativeTo)
 		if err != nil {
 			log.Fatalf("unable to check diff vs. %s: %s", fromCommit, err)
 		}
