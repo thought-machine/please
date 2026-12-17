@@ -71,3 +71,24 @@ func TestChangedFileNames(t *testing.T) {
 	assert.ElementsMatch(t, expected, g.ChangedFiles("HEAD~1", false, ""))
 	assert.ElementsMatch(t, expected, g.ChangesIn("HEAD", ""))
 }
+
+func TestAreIgnored(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, args := range [][]string{{"init", "-q"}, {"config", "core.quotePath", "true"}} {
+		out, err := exec.Command("git", args...).CombinedOutput()
+		assert.NoError(t, err, string(out))
+	}
+	assert.NoError(t, os.WriteFile(".gitignore", []byte("plain.txt\ncaf\u00e9.txt\n\u65b0.txt\ntab\tname.txt\n"), 0644))
+	g := &git{repoRoot: dir}
+
+	assert.True(t, g.AreIgnored("plain.txt"))
+	assert.True(t, g.AreIgnored("caf\u00e9.txt"))
+	assert.True(t, g.AreIgnored("tab\tname.txt"))
+	assert.True(t, g.AreIgnored("plain.txt", "caf\u00e9.txt", "\u65b0.txt"))
+	assert.False(t, g.AreIgnored("caf\u00e9.txt", "other.txt"))
+	assert.Equal(t, []string{"other.txt"}, g.getUnIgnored("caf\u00e9.txt", "other.txt", "\u65b0.txt"))
+}

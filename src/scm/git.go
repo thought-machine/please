@@ -264,14 +264,22 @@ func (g *git) AreIgnored(files ...string) bool {
 }
 
 func (g *git) getUnIgnored(files ...string) []string {
-	args := append([]string{"check-ignore"}, files...)
-	out, err := exec.Command("git", args...).Output()
+	// -z keeps git from quoting unusual file names (core.quotePath), so the names it prints match ours.
+	// git only allows -z together with --stdin.
+	var stdin strings.Builder
+	for _, f := range files {
+		stdin.WriteString(f)
+		stdin.WriteByte(0)
+	}
+	cmd := exec.Command("git", "check-ignore", "-z", "--stdin")
+	cmd.Stdin = strings.NewReader(stdin.String())
+	out, err := cmd.Output()
 	if err != nil {
 		// if exit code is 1 none are ignored. else there was a fatal error so we assume none are ignored. either way return all files
 		return files
 	}
 	ignored := make(map[string]bool, len(files))
-	for _, f := range strings.Split(string(out), "\n") {
+	for _, f := range strings.Split(string(out), "\x00") {
 		if len(f) == 0 {
 			continue
 		}
