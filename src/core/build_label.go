@@ -44,23 +44,28 @@ var OriginalTarget = BuildLabel{PackageName: "", Name: "_ORIGINAL"}
 
 // String returns a string representation of this build label.
 func (label BuildLabel) String() string {
+	// N.B. We call this often so we make some effort to optimise here.
+	// The compiler does a better job when we do all concatenations in one go; it is de-optimised by any conditionals etc.
 	zero := BuildLabel{} //nolint:ifshort
 	if label == zero {
 		return ""
 	} else if label.IsOriginalTarget() {
 		return "command-line targets"
-	}
-	s := "//" + label.PackageName
-	if label.Subrepo != "" {
-		s = "///" + label.Subrepo + s
-	}
-	if label.IsAllSubpackages() {
-		if label.PackageName == "" {
-			return s + "..."
+	} else if label.IsAllSubpackages() {
+		if label.Subrepo != "" {
+			if label.PackageName == "" {
+				return "///" + label.Subrepo + "//..."
+			}
+			return "///" + label.Subrepo + "//" + label.PackageName + "/..."
 		}
-		return s + "/..."
+		if label.PackageName == "" {
+			return "//..."
+		}
+		return "//" + label.PackageName + "/..."
+	} else if label.Subrepo != "" {
+		return "///" + label.Subrepo + "//" + label.PackageName + ":" + label.Name
 	}
-	return s + ":" + label.Name
+	return "//" + label.PackageName + ":" + label.Name
 }
 
 func (label BuildLabel) IsOriginalTarget() bool {
