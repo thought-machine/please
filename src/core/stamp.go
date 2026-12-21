@@ -12,7 +12,7 @@ import (
 // embed information into the output (for example information from labels or licences).
 func StampFile(state *BuildState, target *BuildTarget) []byte {
 	info := &stampInfo{
-		Targets: map[BuildLabel]targetInfo{},
+		Targets: map[string]targetInfo{},
 	}
 	populateStampInfo(state, target, info)
 	var buf bytes.Buffer
@@ -30,7 +30,7 @@ func StampFile(state *BuildState, target *BuildTarget) []byte {
 
 func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) {
 	accepted, _ := target.CheckLicences(state.Config)
-	info.Targets[target.Label] = targetInfo{
+	info.Targets[target.Label.String()] = targetInfo{
 		Licences:        target.Licences,
 		AcceptedLicence: accepted,
 		Labels:          target.Labels,
@@ -39,14 +39,14 @@ func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) 
 		if dep == nil {
 			log.Fatalf("Can't stamp %s; dependency %s not in build graph", target.Label, label)
 		}
-		if _, present := info.Targets[label]; !present {
+		if _, present := info.Targets[label.String()]; !present {
 			populateStampInfo(state, dep, info)
 		}
 	}
 }
 
 type stampInfo struct {
-	Targets map[BuildLabel]targetInfo `json:"targets"`
+	Targets map[string]targetInfo `json:"targets"`
 }
 
 type targetInfo struct {
