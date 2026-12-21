@@ -16,6 +16,8 @@ func StampFile(state *BuildState, target *BuildTarget) []byte {
 	}
 	populateStampInfo(state, target, info)
 	var buf bytes.Buffer
+	// Take a guess at sizing. 200 bytes per target is reasonable empirically.
+	buf.Grow(len(info.Targets) * 200)
 	// Encoding options here mostly mimic v1 encoding/json's behaviour and/or are more efficient
 	enc := jsontext.NewEncoder(&buf, json.JoinOptions(
 		jsontext.WithIndent("  "),
