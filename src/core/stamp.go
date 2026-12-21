@@ -11,10 +11,16 @@ import (
 // This file contains information about its transitive dependencies that can be used to
 // embed information into the output (for example information from labels or licences).
 func StampFile(state *BuildState, target *BuildTarget) []byte {
+	targets := map[*BuildTarget]targetInfo{}
+	populateStampInfo(state, target, targets)
+	// This is unintuitive but it's quite a bit faster to build the map with a pointer key,
+	// but faster to serialise with a string key, especially since we're sorting keys via Deterministic(true).
 	info := &stampInfo{
-		Targets: map[*BuildTarget]targetInfo{},
+		Targets: make(map[string]targetInfo, len(targets)),
 	}
-	populateStampInfo(state, target, info)
+	for k, v := range targets {
+		info.Targets[k.Label.String()] = v
+	}
 	var buf bytes.Buffer
 	// Take a guess at sizing. 200 bytes per target is reasonable empirically.
 	buf.Grow(len(info.Targets) * 200)
@@ -33,9 +39,9 @@ func StampFile(state *BuildState, target *BuildTarget) []byte {
 	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 }
 
-func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) {
+func populateStampInfo(state *BuildState, target *BuildTarget, targets map[*BuildTarget]targetInfo) {
 	accepted, _ := target.CheckLicences(state.Config)
-	info.Targets[target] = targetInfo{
+	targets[target] = targetInfo{
 		Licences:        target.Licences,
 		AcceptedLicence: accepted,
 		Labels:          target.Labels,
@@ -44,14 +50,14 @@ func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) 
 		if dep == nil {
 			log.Fatalf("Can't stamp %s; dependency %s not in build graph", target.Label, label)
 		}
-		if _, present := info.Targets[dep]; !present {
-			populateStampInfo(state, dep, info)
+		if _, present := targets[dep]; !present {
+			populateStampInfo(state, dep, targets)
 		}
 	}
 }
 
 type stampInfo struct {
-	Targets map[*BuildTarget]targetInfo `json:"targets"`
+	Targets map[string]targetInfo `json:"targets"`
 }
 
 type targetInfo struct {
