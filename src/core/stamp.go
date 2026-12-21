@@ -1,7 +1,9 @@
 package core
 
 import (
-	"encoding/json"
+	"bytes"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 )
 
 // StampFile returns the contents of a stamp file, that is the data that would be written for
@@ -13,11 +15,16 @@ func StampFile(state *BuildState, target *BuildTarget) []byte {
 		Targets: map[BuildLabel]targetInfo{},
 	}
 	populateStampInfo(state, target, info)
-	b, err := json.MarshalIndent(info, "", "  ")
-	if err != nil {
-		log.Fatalf("Failed to encode stamp file: %s", err)
-	}
-	return b
+	var buf bytes.Buffer
+	// Encoding options here mostly mimic v1 encoding/json's behaviour and/or are more efficient
+	enc := jsontext.NewEncoder(&buf, json.JoinOptions(
+		jsontext.WithIndent("  "),
+		json.Deterministic(true),
+		jsontext.AllowInvalidUTF8(true),
+		jsontext.AllowDuplicateNames(true),
+	))
+	json.MarshalEncode(enc, info)
+	return buf.Bytes()
 }
 
 func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) {
