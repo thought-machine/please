@@ -24,7 +24,8 @@ func StampFile(state *BuildState, target *BuildTarget) []byte {
 		jsontext.AllowDuplicateNames(true),
 	))
 	json.MarshalEncode(enc, info)
-	return buf.Bytes()
+	// Trim the trailing newline so we match exactly what encoding/json v1 used to emit (so we don't change hashes)
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 }
 
 func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) {
