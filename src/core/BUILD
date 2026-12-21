@@ -64,3 +64,9 @@ benchmark(
     srcs = ["graph_benchmark_test.go"],
     deps = [":core"],
 )
+
+benchmark(
+    name = "stamp_benchmark",
+    srcs = ["stamp_benchmark_test.go"],
+    deps = [":core"],
+)
