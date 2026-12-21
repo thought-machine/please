@@ -12,7 +12,7 @@ import (
 // embed information into the output (for example information from labels or licences).
 func StampFile(state *BuildState, target *BuildTarget) []byte {
 	info := &stampInfo{
-		Targets: map[string]targetInfo{},
+		Targets: map[*BuildTarget]targetInfo{},
 	}
 	populateStampInfo(state, target, info)
 	var buf bytes.Buffer
@@ -24,6 +24,9 @@ func StampFile(state *BuildState, target *BuildTarget) []byte {
 		json.Deterministic(true),
 		jsontext.AllowInvalidUTF8(true),
 		jsontext.AllowDuplicateNames(true),
+		json.WithMarshalers(json.MarshalToFunc(func(enc *jsontext.Encoder, t *BuildTarget) error {
+			return enc.WriteToken(jsontext.String(t.Label.String()))
+		})),
 	))
 	json.MarshalEncode(enc, info)
 	// Trim the trailing newline so we match exactly what encoding/json v1 used to emit (so we don't change hashes)
@@ -32,7 +35,7 @@ func StampFile(state *BuildState, target *BuildTarget) []byte {
 
 func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) {
 	accepted, _ := target.CheckLicences(state.Config)
-	info.Targets[target.Label.String()] = targetInfo{
+	info.Targets[target] = targetInfo{
 		Licences:        target.Licences,
 		AcceptedLicence: accepted,
 		Labels:          target.Labels,
@@ -41,14 +44,14 @@ func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) 
 		if dep == nil {
 			log.Fatalf("Can't stamp %s; dependency %s not in build graph", target.Label, label)
 		}
-		if _, present := info.Targets[label.String()]; !present {
+		if _, present := info.Targets[dep]; !present {
 			populateStampInfo(state, dep, info)
 		}
 	}
 }
 
 type stampInfo struct {
-	Targets map[string]targetInfo `json:"targets"`
+	Targets map[*BuildTarget]targetInfo `json:"targets"`
 }
 
 type targetInfo struct {
