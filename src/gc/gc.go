@@ -172,9 +172,8 @@ func addTarget(graph *core.BuildGraph, m targetMap, target *core.BuildTarget) {
 		addTarget(graph, m, graph.Target(dep))
 	}
 	// As above, anything we can't resolve is simply skipped.
-	deps, _ := target.Dependencies(graph)
-	for _, dep := range deps {
-		addTarget(graph, m, dep)
+	for _, dep := range target.Dependencies(graph) {
+		addTarget(graph, m, dep) // nil targets are ignored
 	}
 	if target.Subrepo.IsExternal() {
 		addTarget(graph, m, target.Subrepo.Target)

@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/thought-machine/please/src/build"
@@ -133,12 +134,11 @@ func addJSONTarget(state *core.BuildState, graph *JSONGraph, label core.BuildLab
 			},
 		}
 	}
-	deps, unresolved := target.Dependencies(state.Graph)
-	if len(unresolved) > 0 {
-		log.Fatalf("Can't generate graph for %s; dependencies not in build graph: %s", target.Label, unresolved)
-	}
-	for _, dep := range deps {
-		addJSONTarget(state, graph, dep.Label, done)
+	for label, dep := range target.Dependencies(state.Graph) {
+		if dep == nil {
+			log.Fatalf("Can't generate graph for %s; dependency %s not in build graph", target.Label, label)
+		}
+		addJSONTarget(state, graph, label, done)
 	}
 }
 
@@ -161,12 +161,17 @@ func makeJSONTarget(state *core.BuildState, target *core.BuildTarget) JSONTarget
 	for _, out := range target.Outputs(state.Graph) {
 		t.Outputs = append(t.Outputs, filepath.Join(target.Label.PackageName, out))
 	}
-	deps, unresolved := target.Dependencies(state.Graph)
-	if len(unresolved) > 0 {
-		log.Fatalf("Can't generate graph for %s; dependencies not in build graph: %s", target.Label, unresolved)
+	// Collect and sort these so the output is stable.
+	var deps []core.BuildLabel
+	for label, dep := range target.Dependencies(state.Graph) {
+		if dep == nil {
+			log.Fatalf("Can't generate graph for %s; dependency %s not in build graph", target.Label, label)
+		}
+		deps = append(deps, label)
 	}
+	slices.SortFunc(deps, core.BuildLabel.Compare)
 	for _, dep := range deps {
-		t.Deps = append(t.Deps, dep.Label.String())
+		t.Deps = append(t.Deps, dep.String())
 	}
 	// just use run 1 as this is only used to print the test dir
 	for data := range core.IterRuntimeFiles(state.Graph, target, false, target.TestDir(1)) {

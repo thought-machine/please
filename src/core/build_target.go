@@ -576,37 +576,43 @@ func (target *BuildTarget) DeclaredDependenciesStrict() iter.Seq[BuildLabel] {
 	}
 }
 
-// Dependencies returns the resolved dependencies of this target, applying any require/provide
-// relationships to map each declared dependency to the target(s) that actually satisfy it.
+// Dependencies returns an iterator over the resolved dependencies of this target, applying any
+// require/provide relationships to map each declared dependency to the target(s) that actually satisfy it.
 //
-// The second return is the labels of any dependencies that aren't in the graph. For most callers
-// that indicates something has gone wrong and should be reported, but it's a legitimate state for
-// anything that runs while the graph is still being built up (e.g. the cycle detector).
-func (target *BuildTarget) Dependencies(graph *BuildGraph) ([]*BuildTarget, []BuildLabel) {
-	target.mutex.RLock()
-	labels := make([]BuildLabel, len(target.dependencies))
-	for i, dep := range target.dependencies {
-		labels[i] = dep.Label
-	}
-	target.mutex.RUnlock()
-	ret := make([]*BuildTarget, 0, len(labels))
-	var unresolved []BuildLabel
-	for _, l := range labels {
-		depTarget := graph.Target(l)
-		if depTarget == nil {
-			unresolved = append(unresolved, l)
-			continue
-		}
-		for _, provided := range depTarget.ProvideFor(target) {
-			if t := graph.Target(provided); t != nil {
-				ret = append(ret, t)
-			} else {
-				unresolved = append(unresolved, provided)
+// Dependencies are yielded in declaration order (not sorted) and may contain duplicates.
+// Any that aren't in the graph are yielded with a nil target; for most callers that indicates something
+// has gone wrong and should be reported, but it's a legitimate state for anything that runs while the
+// graph is still being built up (e.g. the cycle detector).
+//
+// N.B. This holds a read lock on the target for the duration of iteration; callers recursing into
+// dependencies will hold locks down the chain. That's fine since the graph is acyclic, but you must not
+// modify the target's dependencies from within the loop.
+func (target *BuildTarget) Dependencies(graph *BuildGraph) iter.Seq2[BuildLabel, *BuildTarget] {
+	return func(yield func(BuildLabel, *BuildTarget) bool) {
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		for _, dep := range target.dependencies {
+			depTarget := graph.Target(dep.Label)
+			if depTarget == nil {
+				if !yield(dep.Label, nil) {
+					return
+				}
+				continue
+			}
+			provided, ok := depTarget.provideFor(target)
+			if !ok {
+				if !yield(dep.Label, depTarget) {
+					return
+				}
+				continue
+			}
+			for _, p := range provided {
+				if !yield(p, graph.Target(p)) {
+					return
+				}
 			}
 		}
 	}
-	slices.SortFunc(ret, compareTargets)
-	return ret, unresolved
 }
 
 // ExternalDependencies returns the resolved dependencies of this target, with any internal

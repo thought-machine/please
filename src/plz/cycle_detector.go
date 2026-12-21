@@ -103,12 +103,13 @@ func (c *cycleDetector) deps(label core.BuildLabel) iter.Seq[core.BuildLabel] {
 			Name:        "all",
 		}})
 	}
-	resolved, unresolved := target.Dependencies(c.graph)
-	deps := make([]core.BuildLabel, 0, len(resolved)+len(unresolved))
-	for _, dep := range resolved {
-		deps = append(deps, dep.Label)
+	// Collect these eagerly rather than iterating lazily; the latter would hold the target's lock
+	// for the whole of the DFS below it, which is not a good idea while the graph is still being built.
+	// Unresolved dependencies are still interesting here since we may be waiting on them.
+	var deps []core.BuildLabel
+	for dep := range target.Dependencies(c.graph) {
+		deps = append(deps, dep)
 	}
-	deps = append(deps, unresolved...)
 	return slices.Values(append(deps, slices.Collect(c.graph.Subincludes(label))...))
 }
 

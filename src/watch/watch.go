@@ -104,9 +104,10 @@ func startWatching(watcher *fsnotify.Watcher, state *core.BuildState, labels []c
 			}
 		}
 		// Anything unresolved just doesn't get watched; it's not worth failing the whole watch for.
-		deps, _ := target.Dependencies(state.Graph)
-		for _, dep := range deps {
-			startWatch(dep)
+		for _, dep := range target.Dependencies(state.Graph) {
+			if dep != nil {
+				startWatch(dep)
+			}
 		}
 		pkg := state.Graph.PackageOrDie(target.Label)
 		if _, present := files.Load(pkg.Filename); !present {
