@@ -70,3 +70,9 @@ benchmark(
     srcs = ["stamp_benchmark_test.go"],
     deps = [":core"],
 )
+
+benchmark(
+    name = "build_label_benchmark",
+    srcs = ["build_label_benchmark_test.go"],
+    deps = [":core"],
+)
