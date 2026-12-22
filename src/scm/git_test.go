@@ -24,6 +24,48 @@ func TestParseChangedLines(t *testing.T) {
 	}, m)
 }
 
+func TestChangedLinesIgnoresGitConfig(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	run := func(args ...string) {
+		t.Helper()
+		args = append([]string{"-c", "user.name=test", "-c", "user.email=test@please.build", "-c", "commit.gpgsign=false"}, args...)
+		out, err := exec.Command("git", args...).CombinedOutput()
+		assert.NoError(t, err, string(out))
+	}
+
+	run("init", "-q")
+	assert.NoError(t, os.Mkdir("b", 0755))
+	for _, name := range []string{"plain.txt", "b/file.txt"} {
+		assert.NoError(t, os.WriteFile(name, []byte("1\n2\n3\n4\n5\n"), 0644))
+	}
+	run("add", ".")
+	run("commit", "-q", "-m", "first")
+	run("update-ref", "refs/remotes/origin/master", "HEAD")
+	for _, name := range []string{"plain.txt", "b/file.txt"} {
+		assert.NoError(t, os.WriteFile(name, []byte("1\nx\n3\nx\n5\n"), 0644))
+	}
+
+	g := &git{repoRoot: dir}
+	expected := map[string][]int{"plain.txt": {2, 4}, "b/file.txt": {2, 4}}
+	for _, config := range [][]string{
+		{"diff.mnemonicPrefix", "true"},
+		{"diff.noprefix", "true"},
+		{"diff.interHunkContext", "5"},
+	} {
+		t.Run(config[0], func(t *testing.T) {
+			run("config", config[0], config[1])
+			defer run("config", "--unset", config[0])
+			lines, err := g.ChangedLines()
+			assert.NoError(t, err)
+			assert.Equal(t, expected, lines)
+		})
+	}
+}
+
 func TestChangedFileNames(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found")
