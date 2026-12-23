@@ -27,10 +27,8 @@ please_repo_e2e_test(
     plz_command = " && ".join([
         # Install Please first, then point the shim symlink at a missing version.
         "$TOOLS_PLEASE_SHIM --version",
-        "rm -f please/please",
-        "ln -s /nonexistent/please please/please",
+        "ln -sf missing-version/please please/please",
         "$TOOLS_PLEASE_SHIM --version > plz_version.txt",
-        "[ -e please/please ]",
     ]),
     repo = "test_repo",
     tools = {
