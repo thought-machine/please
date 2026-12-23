@@ -1,7 +1,16 @@
+Version 17.37.1
+---------------
+    * Some memory optimisations (#3689, #3697)
+    * Fix for arch specific subrepos using the wrong parent configs. (#3403)
+    * List the old path of a moved file in ChangedFiles (#3693)
+    * Small improvement to remote execution hash function selection (#3691)
+    * Read ignored file names from git check-ignore with -z (#3696)
+    * Ignore the user's diff config in ChangedLines (#3699)
+
 Version 17.37.0
 ---------------
     * Parsing prioritises existing work over starting new work (#3686)
-	* Reduce memory usage related to tests (#3687)
+    * Reduce memory usage related to tests (#3687)
     * Sandbox now takes a `SANDBOX_CONNECT_PORTS` option using Landlock (#3682)
 
 Version 17.36.1
