@@ -3,6 +3,7 @@ package core
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"testing"
@@ -420,19 +421,38 @@ func TestDependencies(t *testing.T) {
 	target3 := makeTarget1("//src/core:target3", "", target1, target2)
 	graph := graphWith(target1, target2, target3)
 	assert.Empty(t, slices.Collect(target1.DeclaredDependencies()))
-	resolved, unresolved := target1.Dependencies(graph)
-	assert.Empty(t, resolved)
-	assert.Empty(t, unresolved)
+	assert.Empty(t, collectDependencies(target1, graph))
 
 	assert.Equal(t, []BuildLabel{target1.Label}, slices.Collect(target2.DeclaredDependencies()))
-	resolved, unresolved = target2.Dependencies(graph)
-	assert.Equal(t, []*BuildTarget{target1}, resolved)
-	assert.Empty(t, unresolved)
+	assert.Equal(t, map[BuildLabel]*BuildTarget{target1.Label: target1}, collectDependencies(target2, graph))
 
 	assert.Equal(t, []BuildLabel{target1.Label, target2.Label}, slices.Collect(target3.DeclaredDependencies()))
-	resolved, unresolved = target3.Dependencies(graph)
-	assert.Equal(t, []*BuildTarget{target1, target2}, resolved)
-	assert.Empty(t, unresolved)
+	assert.Equal(t, map[BuildLabel]*BuildTarget{target1.Label: target1, target2.Label: target2}, collectDependencies(target3, graph))
+}
+
+func TestDependenciesProvides(t *testing.T) {
+	target1 := makeTarget1("//src/core:target1", "")
+	target2 := makeTarget1("//src/core:target2", "")
+	target3 := makeTarget1("//src/core:target3", "", target1)
+	target4 := makeTarget1("//src/core:target4", "", target3)
+	target3.AddProvide("go", []BuildLabel{target2.Label})
+	target4.Requires = []string{"go"}
+	graph := graphWith(target1, target2, target3, target4)
+	// target4 depends on target3, which provides target2 instead.
+	assert.Equal(t, map[BuildLabel]*BuildTarget{target2.Label: target2}, collectDependencies(target4, graph))
+	// target3 doesn't require anything so gets target1 directly.
+	assert.Equal(t, map[BuildLabel]*BuildTarget{target1.Label: target1}, collectDependencies(target3, graph))
+}
+
+func TestDependenciesUnresolved(t *testing.T) {
+	target1 := makeTarget1("//src/core:target1", "")
+	target2 := makeTarget1("//src/core:target2", "", target1)
+	// target1 isn't added to the graph
+	assert.Equal(t, map[BuildLabel]*BuildTarget{target1.Label: nil}, collectDependencies(target2, graphWith(target2)))
+}
+
+func collectDependencies(target *BuildTarget, graph *BuildGraph) map[BuildLabel]*BuildTarget {
+	return maps.Collect(target.Dependencies(graph))
 }
 
 func TestBuildDependencies(t *testing.T) {
@@ -526,9 +546,7 @@ func TestAddDependency(t *testing.T) {
 	target2.AddMaybeExportedDependency(target1.Label, true, false, false, false)
 	assert.Equal(t, []BuildLabel{target1.Label}, slices.Collect(target2.DeclaredDependencies()))
 	assert.Equal(t, []BuildLabel{target1.Label}, slices.Collect(target2.ExportedDependencies()))
-	resolved, unresolved := target2.Dependencies(graphWith(target1, target2))
-	assert.Equal(t, []*BuildTarget{target1}, resolved)
-	assert.Empty(t, unresolved)
+	assert.Equal(t, map[BuildLabel]*BuildTarget{target1.Label: target1}, collectDependencies(target2, graphWith(target1, target2)))
 }
 
 func TestAddRuntimeDependency(t *testing.T) {

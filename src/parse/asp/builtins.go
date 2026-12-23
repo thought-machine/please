@@ -1227,12 +1227,11 @@ func getLabelsInternal(graph *core.BuildGraph, target *core.BuildTarget, prefix 
 			return
 		}
 		if !t.OutputIsComplete || t == target || all {
-			deps, unresolved := t.Dependencies(graph)
-			if len(unresolved) > 0 {
-				// Shouldn't happen; by the time this is callable the target's dependencies are built.
-				log.Fatalf("get_labels called on %s, but its dependencies aren't in the build graph: %s", t.Label, unresolved)
-			}
-			for _, dep := range deps {
+			for label, dep := range t.Dependencies(graph) {
+				if dep == nil {
+					// Shouldn't happen; by the time this is callable the target's dependencies are built.
+					log.Fatalf("get_labels called on %s, but its dependency %s isn't in the build graph", t.Label, label)
+				}
 				if !done[dep] {
 					getLabels(dep, max(depth-1, -1))
 				}

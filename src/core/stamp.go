@@ -1,7 +1,9 @@
 package core
 
 import (
-	"encoding/json"
+	"bytes"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 )
 
 // StampFile returns the contents of a stamp file, that is the data that would be written for
@@ -9,37 +11,53 @@ import (
 // This file contains information about its transitive dependencies that can be used to
 // embed information into the output (for example information from labels or licences).
 func StampFile(state *BuildState, target *BuildTarget) []byte {
+	targets := map[*BuildTarget]targetInfo{}
+	populateStampInfo(state, target, targets)
+	// This is unintuitive but it's quite a bit faster to build the map with a pointer key,
+	// but faster to serialise with a string key, especially since we're sorting keys via Deterministic(true).
 	info := &stampInfo{
-		Targets: map[BuildLabel]targetInfo{},
+		Targets: make(map[string]targetInfo, len(targets)),
 	}
-	populateStampInfo(state, target, info)
-	b, err := json.MarshalIndent(info, "", "  ")
-	if err != nil {
-		log.Fatalf("Failed to encode stamp file: %s", err)
+	for k, v := range targets {
+		info.Targets[k.Label.String()] = v
 	}
-	return b
+	var buf bytes.Buffer
+	// Take a guess at sizing. 200 bytes per target is reasonable empirically.
+	buf.Grow(len(info.Targets) * 200)
+	// Encoding options here mostly mimic v1 encoding/json's behaviour and/or are more efficient
+	enc := jsontext.NewEncoder(&buf, json.JoinOptions(
+		jsontext.WithIndent("  "),
+		json.Deterministic(true),
+		jsontext.AllowInvalidUTF8(true),
+		jsontext.AllowDuplicateNames(true),
+		json.WithMarshalers(json.MarshalToFunc(func(enc *jsontext.Encoder, t *BuildTarget) error {
+			return enc.WriteToken(jsontext.String(t.Label.String()))
+		})),
+	))
+	json.MarshalEncode(enc, info)
+	// Trim the trailing newline so we match exactly what encoding/json v1 used to emit (so we don't change hashes)
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 }
 
-func populateStampInfo(state *BuildState, target *BuildTarget, info *stampInfo) {
+func populateStampInfo(state *BuildState, target *BuildTarget, targets map[*BuildTarget]targetInfo) {
 	accepted, _ := target.CheckLicences(state.Config)
-	info.Targets[target.Label] = targetInfo{
+	targets[target] = targetInfo{
 		Licences:        target.Licences,
 		AcceptedLicence: accepted,
 		Labels:          target.Labels,
 	}
-	deps, unresolved := target.Dependencies(state.Graph)
-	if len(unresolved) > 0 {
-		log.Fatalf("Can't stamp %s; dependencies not in build graph: %s", target.Label, unresolved)
-	}
-	for _, dep := range deps {
-		if _, present := info.Targets[dep.Label]; !present {
-			populateStampInfo(state, dep, info)
+	for label, dep := range target.Dependencies(state.Graph) {
+		if dep == nil {
+			log.Fatalf("Can't stamp %s; dependency %s not in build graph", target.Label, label)
+		}
+		if _, present := targets[dep]; !present {
+			populateStampInfo(state, dep, targets)
 		}
 	}
 }
 
 type stampInfo struct {
-	Targets map[BuildLabel]targetInfo `json:"targets"`
+	Targets map[string]targetInfo `json:"targets"`
 }
 
 type targetInfo struct {
