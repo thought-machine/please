@@ -209,7 +209,8 @@ func (g *git) Remove(names []string) error {
 }
 
 func (g *git) ChangedLines() (map[string][]int, error) {
-	cmd := exec.Command("git", "diff", "origin/master", "--unified=0", "--no-color", "--no-ext-diff")
+	// Set the prefixes and hunk context here so the user's git config (e.g. diff.mnemonicPrefix) can't change what we parse.
+	cmd := exec.Command("git", "diff", "origin/master", "--unified=0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--no-color", "--no-ext-diff")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("git diff failed: %s\nOutput:\n%s", err, string(out))
