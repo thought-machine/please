@@ -1,5 +1,4 @@
 *.build_defs linguist-language=Starlark diff=python
-BUILD text eol=lf
 BUILD.plz linguist-language=Starlark diff=python
 docs/* linguist-documentation
 *_bindata.go linguist-generated
