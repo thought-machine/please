@@ -20,6 +20,23 @@ please_repo_e2e_test(
 )
 
 please_repo_e2e_test(
+    name = "install_with_broken_symlink",
+    expect_output_contains = {
+        "plz_version.txt": "Please version 17.11.0",
+    },
+    plz_command = " && ".join([
+        # Install Please first, then point the shim symlink at a missing version.
+        "$TOOLS_PLEASE_SHIM --version",
+        "ln -sf missing-version/please please/please",
+        "$TOOLS_PLEASE_SHIM --version > plz_version.txt",
+    ]),
+    repo = "test_repo",
+    tools = {
+        "please_shim": "//tools/please_shim",
+    },
+)
+
+please_repo_e2e_test(
     name = "no_binary_no_completion",
     expected_output = {
         # No completions.

@@ -216,10 +216,12 @@ func main() {
 	resolvePleaseLocation(config)
 	state.pleaseExecutable = filepath.Join(config.Please.Location, "please")
 
-	// Install Please if not found.
-	if !fs.FileExists(state.pleaseExecutable) {
+	// Install Please if it is missing, including when the executable is a dangling symlink.
+	if _, err := os.Stat(state.pleaseExecutable); os.IsNotExist(err) {
 		installPlease(config)
 		panic("The new Please binary installed should have replaced this process")
+	} else if err != nil {
+		log.Fatalf("Unable to stat Please binary: %s", err)
 	}
 
 	// Update Please if necessary, which also replaces this process.
