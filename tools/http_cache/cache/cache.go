@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	logger "github.com/thought-machine/please/src/cli/logging"
 	"github.com/thought-machine/please/src/fs"
@@ -27,23 +28,35 @@ func New(dir string) *Cache {
 
 // ServeHTTP implements the http.Handler interface for the cache
 func (c *Cache) ServeHTTP(resp http.ResponseWriter, req *http.Request) {
-	uri := req.RequestURI
+	path, err := c.path(req)
+	if err != nil {
+		http.Error(resp, err.Error(), http.StatusBadRequest)
+		return
+	}
 	switch req.Method {
 	case http.MethodPut:
-		err := c.store(uri, req.Body)
+		err := c.store(path, req.Body)
 		if err != nil {
 			log.Errorf("Failed to store in cache: %v", err)
 			resp.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprintf(resp, "failed to store in cache: %v", err)
 		}
 	case http.MethodGet:
-		http.ServeFile(resp, req, filepath.Join(c.Dir, uri))
+		http.ServeFile(resp, req, path)
 	}
 }
 
-func (c *Cache) store(uri string, data io.Reader) error {
-	path := filepath.Join(c.Dir, uri)
-	if err := fs.RemoveAll(uri); err != nil {
+// path returns the file for a request, which is always strictly inside the cache directory.
+func (c *Cache) path(req *http.Request) (string, error) {
+	name := strings.Trim(req.URL.Path, "/")
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+		return "", fmt.Errorf("invalid cache key")
+	}
+	return filepath.Join(c.Dir, name), nil
+}
+
+func (c *Cache) store(path string, data io.Reader) error {
+	if err := fs.RemoveAll(path); err != nil {
 		return err
 	}
 
