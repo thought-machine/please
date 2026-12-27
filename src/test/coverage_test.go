@@ -1,6 +1,7 @@
 package test
 
 import (
+	"encoding/xml"
 	"testing"
 
 	"github.com/peterebden/tools/cover"
@@ -293,4 +294,36 @@ func TestGetDirectoryCoverage(t *testing.T) {
 		"my/dir2": 75.0,
 	}
 	assert.Equal(t, expectedDirCoverage, dirCoverage)
+}
+
+func TestXMLCoverageIncludesFilesMissingFromTestResults(t *testing.T) {
+	coverage := core.NewTestCoverage()
+	coverage.Tests[target.Label] = map[string][]core.LineCoverage{
+		"tested.go":   {core.Covered},
+		"excluded.go": {core.Covered},
+	}
+	coverage.Files["tested.go"] = []core.LineCoverage{core.Covered}
+	// mergeCoverage adds original sources that no test reported to Files only.
+	coverage.Files["untested.go"] = []core.LineCoverage{core.Uncovered, core.Uncovered}
+
+	var report coverageType
+	if err := xml.Unmarshal(coverageResultToXML(nil, *coverage), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.LinesValid != 3 || report.LinesCovered != 1 || report.LineRate != 0.3333 {
+		t.Errorf("Expected 1 of 3 lines covered, got %d of %d (rate %v)", report.LinesCovered, report.LinesValid, report.LineRate)
+	}
+	files := map[string]string{}
+	for _, pkg := range report.Packages {
+		for _, cls := range pkg.Classes {
+			files[cls.Filename] = pkg.Name
+			if cls.Filename == "untested.go" {
+				assert.Len(t, cls.Lines, 2)
+				for _, line := range cls.Lines {
+					assert.Zero(t, line.Hits)
+				}
+			}
+		}
+	}
+	assert.Equal(t, map[string]string{"tested.go": target.Label.String(), "untested.go": "unreported"}, files)
 }

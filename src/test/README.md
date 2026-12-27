@@ -40,3 +40,11 @@ tests (including any re-runs for flakes).
 Once all of the targets have been executed, these `core.TestSuite`s are
 collected into one `core.TestSuites` object. This is then rendered as XML
 to the output file mentioned above.
+
+Coverage
+--------
+
+In the XML report from `plz cover`, each test target has a package containing
+the files it reported. Source files included in coverage but reported by no
+test appear once in a separate `unreported` package. Their uncovered lines
+count towards the overall line rate, as they do in the JSON report.

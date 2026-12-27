@@ -4,6 +4,7 @@ package test
 
 import (
 	"encoding/xml"
+	"maps"
 	"math"
 	"path/filepath"
 	"strings"
@@ -44,7 +45,7 @@ func parseXMLLines(lines []xmlCoverageLine) []core.LineCoverage {
 	return ret
 }
 
-// Covert the Coverage result to XML bytes, ready to be write to file
+// coverageResultToXML groups reported files by test and includes unreported sources separately.
 func coverageResultToXML(sources []core.BuildLabel, coverage core.TestCoverage) []byte {
 	linesValid := 0
 	linesCovered := 0
@@ -56,15 +57,11 @@ func coverageResultToXML(sources []core.BuildLabel, coverage core.TestCoverage) 
 		sourcesAsStr[i] = filepath.Join(core.RepoRoot, source.PackageName)
 	}
 
-	// Get the list of packages for <package> tag in the coverage xml file
 	var packages []pkg
-	for label, coverage := range coverage.Tests {
-		packageName := label.String()
-
-		// Get the list of classes for <class> tag in the coverage xml file
+	addPackage := func(packageName string, files map[string][]core.LineCoverage) {
 		var classes []class
 		classLineRateTotal := 0.0
-		for className, lineCover := range coverage {
+		for className, lineCover := range files {
 			// Do not include files in coverage report if its not valid
 			if !cli.ContainsString(className, validFiles) {
 				continue
@@ -82,13 +79,22 @@ func coverageResultToXML(sources []core.BuildLabel, coverage core.TestCoverage) 
 			linesCovered += covered
 		}
 
-		pkgLineRate := classLineRateTotal / float64(len(classes))
-
 		if len(classes) != 0 {
+			pkgLineRate := classLineRateTotal / float64(len(classes))
 			pkg := pkg{Name: packageName, Classes: classes, LineRate: formatFloatPrecision(pkgLineRate, 4)}
 			packages = append(packages, pkg)
 		}
 	}
+
+	// mergeCoverage adds untested sources to Files without attributing them to a test.
+	unreported := maps.Clone(coverage.Files)
+	for label, files := range coverage.Tests {
+		addPackage(label.String(), files)
+		for filename := range files {
+			delete(unreported, filename)
+		}
+	}
+	addPackage("unreported", unreported)
 
 	topLevelLineRate := float64(linesCovered) / float64(linesValid)
 
