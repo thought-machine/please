@@ -16,23 +16,22 @@ var log = logging.Log
 // root gitignore, only targets that sit under that part of the repo will be added.
 func UpdateGitignore(graph *core.BuildGraph, labels []core.BuildLabel, gitignore string) error {
 	pkg := filepath.Dir(gitignore)
+	if pkg == "." {
+		pkg = ""
+	}
+	// Matches this package and everything below it.
+	under := core.BuildLabel{PackageName: pkg, Name: "..."}
 	files := make([]string, 0, len(labels))
 	vcs := scm.NewFallback(core.RepoRoot)
 
 	for _, l := range labels {
 		t := graph.TargetOrDie(l)
-		if !t.HasLabel("codegen") {
+		if !t.HasLabel("codegen") || !under.Includes(t.Label) {
+			// Don't add files that are not under this package to the .gitignore
 			continue
 		}
+		relativePkg := strings.TrimPrefix(strings.TrimPrefix(t.Label.PackageName, pkg), "/")
 		for _, out := range t.Outputs(graph) {
-			relativePkg := t.Label.PackageName
-			if pkg != "." {
-				if !strings.HasPrefix(t.Label.PackageName, pkg) {
-					// Don't add files that are not under this package to the .gitignore
-					continue
-				}
-				relativePkg = strings.TrimPrefix(strings.TrimPrefix(t.Label.PackageName, pkg), "/")
-			}
 			if vcs.AreIgnored(filepath.Join(t.Label.PackageName, out)) {
 				continue
 			}
@@ -42,6 +41,7 @@ func UpdateGitignore(graph *core.BuildGraph, labels []core.BuildLabel, gitignore
 	return vcs.IgnoreFiles(gitignore, files)
 }
 
+// allLabelGenOuts returns the generated files of the given labels, relative to the repo root.
 func allLabelGenOuts(graph *core.BuildGraph, labels []core.BuildLabel) []string {
 	outs := []string{}
 	for _, l := range labels {
@@ -49,7 +49,9 @@ func allLabelGenOuts(graph *core.BuildGraph, labels []core.BuildLabel) []string 
 		if !t.HasLabel("codegen") {
 			continue
 		}
-		outs = append(outs, t.Outputs(graph)...)
+		for _, out := range t.Outputs(graph) {
+			outs = append(outs, filepath.Join(t.Label.PackageName, out))
+		}
 	}
 	return outs
 }
