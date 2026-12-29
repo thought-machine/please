@@ -66,3 +66,16 @@ func TestGetPackageToParse(t *testing.T) {
 		assert.ElementsMatch(t, []string{"foo/bar/net/thoughtmachine/please/main"}, pkgs)
 	})
 }
+
+func TestCompletePackagesWithDirectoryPatterns(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, dir := range []string{"vendor/ignored.git", "keep.git", "nested/kept.git", "plain", "plz-out"} {
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(dir+"/BUILD", nil, 0644))
+	}
+	config := core.DefaultConfiguration()
+	config.Parse.BuildFileName = []string{"BUILD"}
+	config.Parse.BlacklistDirs = []string{"*.git"}
+	config.Parse.WhitelistDirs = []string{"keep.git", "nested/*.git", "plz-out"}
+	assert.ElementsMatch(t, []string{"keep.git", "nested", "plain"}, findPrefixedPackages(config, "", ""))
+}

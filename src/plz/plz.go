@@ -869,6 +869,7 @@ func FindAllBuildFiles(config *core.Configuration, rootPath, prefix string) <-ch
 		if rootPath == "" {
 			rootPath = "."
 		}
+		excluded := config.BuildFileExclusions(true)
 		if err := fs.Walk(rootPath, func(name string, isDir bool) error {
 			basename := filepath.Base(name)
 			if basename == core.OutDir || (isDir && strings.HasPrefix(basename, ".") && name != ".") {
@@ -880,11 +881,8 @@ func FindAllBuildFiles(config *core.Configuration, rootPath, prefix string) <-ch
 			} else if cli.ContainsString(name, config.Parse.ExperimentalDir) {
 				return filepath.SkipDir // Skip the experimental directory if it's set
 			}
-			// Check against blacklist
-			for _, dir := range config.Parse.BlacklistDirs {
-				if dir == basename || strings.HasPrefix(name, dir) {
-					return filepath.SkipDir
-				}
+			if isDir && excluded(name) {
+				return filepath.SkipDir
 			}
 			return nil
 		}); err != nil {

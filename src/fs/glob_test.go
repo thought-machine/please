@@ -267,3 +267,13 @@ func TestIsInDirectories(t *testing.T) {
 	assert.True(t, isInDirectories("test/test.go", []string{"test"}))
 	assert.True(t, isInDirectories("test/foo", []string{"test"}))
 }
+
+func TestDirectoryMatcher(t *testing.T) {
+	match := NewDirectoryMatcher([]string{"node_modules", "src/*/temp?", "**/*.git", "vendor/[ab]/*.jj", "literal["})
+	for _, dir := range []string{"a/node_modules", "src/pkg/temp1", "repo.git", "a/b/repo.git", "vendor/b/ok.jj", "literal["} {
+		assert.True(t, match(dir), dir)
+	}
+	for _, dir := range []string{"src/node_modules_backup", "pkg/temp1", "src/pkg/sub/temp1", "other/vendor/b/ok.jj", "repo.git-backup"} {
+		assert.False(t, match(dir), dir)
+	}
+}
