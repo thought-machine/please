@@ -1079,7 +1079,7 @@ func pyRangeFunc(s *scope, args []pyObject) pyObject {
 }
 
 func enumerate(s *scope, args []pyObject) pyObject {
-	l, ok := args[0].(pyList)
+	l, ok := asList(args[0])
 	s.Assert(ok, "Argument to enumerate must be a list, not %s", args[0].Type())
 	ret := make(pyList, len(l))
 	for i, li := range l {

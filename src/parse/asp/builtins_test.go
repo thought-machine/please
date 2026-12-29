@@ -113,6 +113,13 @@ func TestStrFormat4(t *testing.T) {
 	}))
 }
 
+func TestEnumerate(t *testing.T) {
+	l := pyList{pyString("a"), pyString("b")}
+	want := pyList{pyList{newPyInt(0), l[0]}, pyList{newPyInt(1), l[1]}}
+	assert.Equal(t, want, enumerate(&scope{}, []pyObject{l}))
+	assert.Equal(t, want, enumerate(&scope{}, []pyObject{l.Freeze()}))
+}
+
 func TestObjLen(t *testing.T) {
 	l := pyList{pyInt(1)}
 	assert.EqualValues(t, 1, objLen(l))
