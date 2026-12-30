@@ -498,7 +498,8 @@ type Configuration struct {
 	Parse struct {
 		ExperimentalDir    []string     `help:"Directory containing experimental code. This is subject to some extra restrictions:\n - Code in the experimental dir can override normal visibility constraints\n - Code outside the experimental dir can never depend on code inside it\n - Tests are excluded from general detection." example:"experimental"`
 		BuildFileName      []string     `help:"Sets the names that Please uses instead of BUILD for its build files.\nFor clarity the documentation refers to them simply as BUILD files but you could reconfigure them here to be something else.\nOne case this can be particularly useful is in cases where you have a subdirectory named build on a case-insensitive file system like HFS+." var:"BUILD_FILE_NAMES"`
-		BlacklistDirs      []string     `help:"Directories to blacklist when recursively searching for BUILD files (e.g. when using plz build ... or similar).\nThis is generally useful when you have large directories within your repo that don't need to be searched, especially things like node_modules that have come from external package managers."`
+		BlacklistDirs      []string     `help:"Directories to skip in recursive BUILD searches. Accepts directory names and glob patterns, e.g. node_modules or **/*.git."`
+		WhitelistDirs      []string     `help:"Exceptions to BlacklistDirs. Patterns containing a slash are relative to the repository root."`
 		PreloadBuildDefs   []string     `help:"Files to preload by the parser before loading any BUILD files.\nSince this is done before the first package is parsed they must be files in the repository, they cannot be subinclude() paths. Use Init instead." example:"build_defs/go_bindata.build_defs"`
 		PreloadSubincludes []BuildLabel `help:"Subinclude targets to preload by the parser before loading any BUILD files.\nSubincludes can be slow so it's recommended to use PreloadBuildDefs where possible." example:"///pleasings//python:requirements"`
 		BuildDefsDir       []string     `help:"Directory to look in when prompted for help topics that aren't known internally." example:"build_defs"`
@@ -1115,6 +1116,44 @@ func (config *Configuration) PrintAliases(w io.Writer) {
 		for _, name := range names {
 			fmt.Fprintf(w, tmpl, name, aliases[name].Desc)
 		}
+	}
+}
+
+// BuildFileExclusions returns a predicate for pruning directories during
+// recursive BUILD discovery and package completion. Historically only the
+// recursive walk also treated literal entries as path prefixes.
+func (config *Configuration) BuildFileExclusions(matchPrefixes bool) func(string) bool {
+	excluded := fs.NewDirectoryMatcher(config.Parse.BlacklistDirs)
+	allowed := fs.NewDirectoryMatcher(config.Parse.WhitelistDirs)
+	var prefixes []string
+	if matchPrefixes {
+		for _, dir := range config.Parse.BlacklistDirs {
+			if !fs.IsGlob(dir) {
+				prefixes = append(prefixes, dir)
+			}
+		}
+	}
+	return func(dir string) bool {
+		if dir == "." || dir == RepoRoot {
+			return false
+		}
+		if filepath.IsAbs(dir) && RepoRoot != "" {
+			dir = strings.TrimPrefix(dir, RepoRoot+string(filepath.Separator))
+		}
+		if excluded(dir) {
+			return !allowed(dir)
+		}
+		for _, prefix := range prefixes {
+			if rest, ok := strings.CutPrefix(dir, prefix); ok {
+				// Test the exception at the level matched by the prefix.
+				// Otherwise allowing "generated" still prunes "generated/src".
+				suffix, _, _ := strings.Cut(rest, "/")
+				if !allowed(prefix + suffix) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 }
 

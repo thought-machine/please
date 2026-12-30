@@ -67,11 +67,12 @@ func findPrefixedPackages(config *core.Configuration, root, prefix string) []str
 		log.Fatalf("%v", err)
 	}
 
+	excluded := config.BuildFileExclusions(false)
 	var matchedPkgs []string
 	for _, d := range dirs {
 		if d.IsDir() && strings.HasPrefix(d.Name(), prefix) {
 			p := filepath.Join(root, d.Name())
-			if containsPackage(config, p) {
+			if containsPackage(config, p, excluded) {
 				matchedPkgs = append(matchedPkgs, p)
 			}
 		}
@@ -112,24 +113,12 @@ func getPackagesAndPackageToParse(config *core.Configuration, query string) ([]s
 	return pkgs, pkg
 }
 
-func isExcluded(config *core.Configuration, dir string) bool {
-	if dir == "plz-out" {
-		return true
-	}
-	for _, blacklisted := range config.Parse.BlacklistDirs {
-		if filepath.Base(dir) == blacklisted {
-			return true
-		}
-	}
-	return false
-}
-
 // containsPackage does a breadth first search for build files returning when it encounters the first BUILD file
-func containsPackage(config *core.Configuration, dir string) bool {
+func containsPackage(config *core.Configuration, dir string, excluded func(string) bool) bool {
 	dirQueue := []string{dir}
 	for len(dirQueue) > 0 {
 		dir, dirQueue = dirQueue[0], dirQueue[1:]
-		if isExcluded(config, dir) {
+		if dir == core.OutDir || excluded(dir) {
 			continue
 		}
 

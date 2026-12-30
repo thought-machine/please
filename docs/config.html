@@ -290,6 +290,30 @@
           <code class="code">node_modules</code> that have come from external
           package managers.
         </p>
+        <p>
+          You can also use glob patterns. A pattern without a slash matches
+          directory names at any depth. A pattern containing a slash matches
+          paths relative to the repository root. For example,
+          <code class="code">**/*.git</code> matches both
+          <code class="code">project.git</code> and
+          <code class="code">vendor/project.git</code>.
+        </p>
+      </div>
+    </li>
+    <li>
+      <div>
+        <h3 class="mt1 f6 lh-title" id="parse.whitelistdirs">
+          WhitelistDirs <span class="normal">(repeated string)</span>
+        </h3>
+        <p>
+          Exceptions to <a href="#parse.blacklistdirs">BlacklistDirs</a> use
+          the same glob syntax. For example, set
+          <code class="code">BlacklistDirs = **/*.jj</code> and
+          <code class="code">WhitelistDirs = projects/*.jj</code> to keep
+          matching directories directly under <code class="code">projects</code>.
+          An exception must match the directory being skipped, since the
+          search never enters an excluded parent.
+        </p>
       </div>
     </li>
     <li>
